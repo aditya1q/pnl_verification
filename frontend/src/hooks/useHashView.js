@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-export const VIEWS = { NET_POSITION: "netposition", BACKOFFICE: "backoffice", MCX: "mcx", USERS: "users" };
+export const VIEWS = { NET_POSITION: "netposition", BACKOFFICE: "backoffice", USERS: "users" };
 
 // "#backoffice?exchange=NSE&date=2026-11-12" -> { page: "backoffice", params }
 function parseHash() {

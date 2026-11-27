@@ -8,13 +8,14 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { readHashParams, VIEWS, writeHashParams } from "@/hooks/useHashView";
 import { cn } from "@/lib/utils";
+import { McxUploadModal, McxUploadResultModal } from "@/pages/mcx/McxUploadModal";
 import { dateString, MONTH_NAMES, today } from "@/utils/dates";
 import { PAGE_SIZE } from "./columns";
 import NetPositionTable from "./NetPositionTable";
 import UploadModal from "./UploadModal";
 import UploadResultModal from "./UploadResultModal";
 
-const EXCHANGES = [{ value: "NSE", label: "NSE" }, { value: "BSE", label: "BSE" }];
+const EXCHANGES = [{ value: "NSE", label: "NSE" }, { value: "BSE", label: "BSE" }, { value: "MCX", label: "MCX" }];
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 // Initial exchange / date from the URL (#netposition?exchange=BSE&date=2026-11-12); invalid values are ignored.
@@ -61,6 +62,7 @@ export default function NetPositionPage() {
   const [days, setDays] = useState([]);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadResult, setUploadResult] = useState(null);
+  const [mcxResult, setMcxResult] = useState(null);
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState(null);
   const [dataError, setDataError] = useState("");
@@ -81,12 +83,16 @@ export default function NetPositionPage() {
     writeHashParams(VIEWS.NET_POSITION, { exchange, date: viewDate });
   }, [exchange, viewDate]);
 
-  // Imported days; open on the newest one (unless the URL named a date).
+  const mcx = exchange === "MCX"; // MCX has its own report, upload and collection
+
+  // Imported days (NSE / BSE and MCX); open on the newest one (unless the URL named a date).
   useEffect(() => {
-    requestJson("/api/net-positions/days")
-      .then((rows) => {
-        setDays(rows || []);
-        setViewDate((current) => current || (rows && rows.length ? rows[0].date : today()));
+    Promise.all([requestJson("/api/net-positions/days"), requestJson("/api/mcx/net-positions/days")])
+      .then(([rows, mcxRows]) => {
+        const all = [...(rows || []), ...(mcxRows || [])];
+        setDays(all);
+        const newest = all.reduce((latest, d) => (d.date > latest ? d.date : latest), "");
+        setViewDate((current) => current || newest || today());
       })
       .catch((err) => setDataError(err.message));
   }, [daysKey]);
@@ -98,17 +104,17 @@ export default function NetPositionPage() {
       setLoading(true); setDataError("");
       try {
         const params = new URLSearchParams({
-          exchange, trade_date: viewDate, sort: sort.key, order: sort.dir,
+          ...(mcx ? {} : { exchange }), trade_date: viewDate, sort: sort.key, order: sort.dir,
           limit: String(PAGE_SIZE), skip: String(page * PAGE_SIZE),
         });
         if (searchText.trim()) params.set("search", searchText.trim());
-        setData(await requestJson(`/api/net-positions?${params}`, { signal: controller.signal }));
+        setData(await requestJson(`${mcx ? "/api/mcx/net-positions" : "/api/net-positions"}?${params}`, { signal: controller.signal }));
       } catch (err) {
         if (err.name !== "AbortError") { setData(null); setDataError(err.message); }
       } finally { setLoading(false); }
     }, 200);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [exchange, viewDate, page, sort.key, sort.dir, searchText, daysKey]);
+  }, [exchange, mcx, viewDate, page, sort.key, sort.dir, searchText, daysKey]);
 
   function changeViewDate(value) { setViewDate(value); setPage(0); }
   function changeMonth(monthIndex) {
@@ -124,7 +130,8 @@ export default function NetPositionPage() {
     setPage(0);
   }
   function handleImported(result) {
-    setUploadResult(result); setUploadOpen(false);
+    if (mcx) setMcxResult(result); else setUploadResult(result);
+    setUploadOpen(false);
     setViewDate(result.date); setPage(0); setDaysKey((v) => v + 1);
   }
 
@@ -148,7 +155,7 @@ export default function NetPositionPage() {
               <SelectTrigger size="sm" className="w-[88px]" aria-label="Year"><SelectValue /></SelectTrigger>
               <SelectContent>{years.map((year) => <SelectItem key={year} value={String(year)}>{year}</SelectItem>)}</SelectContent>
             </Select>
-            {canWrite && <Button size="sm" onClick={() => setUploadOpen(true)}><Upload /> Upload net position</Button>}
+            {canWrite && <Button size="sm" onClick={() => setUploadOpen(true)}><Upload /> {mcx ? "Upload MCX net position" : "Upload net position"}</Button>}
           </div>
         </div>
         <DateStrip year={selectedYear} month={selectedMonth} viewDate={viewDate} loadedDays={loadedDays} onPick={changeViewDate} />
@@ -157,8 +164,10 @@ export default function NetPositionPage() {
       <NetPositionTable exchange={exchange} viewDate={viewDate} data={data} loading={loading} error={dataError}
         searching={Boolean(searchText.trim())} sort={sort} onSort={changeSort} page={page} onPage={setPage} />
 
-      <UploadModal open={uploadOpen} onClose={() => setUploadOpen(false)} onImported={handleImported} />
+      <UploadModal open={uploadOpen && !mcx} onClose={() => setUploadOpen(false)} onImported={handleImported} />
+      <McxUploadModal open={uploadOpen && mcx} onClose={() => setUploadOpen(false)} onImported={handleImported} />
       <UploadResultModal result={uploadResult} onClose={() => setUploadResult(null)} />
+      <McxUploadResultModal result={mcxResult} onClose={() => setMcxResult(null)} />
     </>
   );
 }

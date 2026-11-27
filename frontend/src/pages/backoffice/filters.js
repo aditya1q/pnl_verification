@@ -1,6 +1,6 @@
 export const EMPTY_FILTERS = { exchange: "", date: "", from: "", to: "", symbol: "", instrument: "" };
 
-const EXCHANGES = ["NSE", "BSE"];
+const EXCHANGES = ["NSE", "BSE", "MCX"];
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 // Filters from the URL (#backoffice?exchange=NSE&date=2026-11-12). Invalid values are ignored;

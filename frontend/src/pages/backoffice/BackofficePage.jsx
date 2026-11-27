@@ -5,6 +5,8 @@ import ErrorMessage from "@/components/common/ErrorMessage";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { readHashParams, VIEWS, writeHashParams } from "@/hooks/useHashView";
 import { useRemote } from "@/hooks/useRemote";
+import McxBars from "@/pages/mcx/McxBars";
+import McxPositionsTable from "@/pages/mcx/McxPositionsTable";
 import { formatDay } from "@/utils/format";
 import { PAGE_SIZE } from "./columns";
 import DailyTable from "./DailyTable";
@@ -20,8 +22,8 @@ const TABS = [
   { value: "positions", label: "Open positions", icon: Layers },
 ];
 
-function tabHint(tab, positionsAsOf) {
-  if (tab === "daily") return "From each day's net position. C/F and carried positions square off first, then average price. Day P&L = realized + change in unrealized.";
+function tabHint(tab, positionsAsOf, mcx) {
+  if (tab === "daily") return `From each day's net position. C/F and carried positions square off first, then average price. Day P&L = realized + change in unrealized.${mcx ? " MCX qty in price units (lots × lot size)." : ""}`;
   if (tab === "monthly") return "Month P&L = realized in the month + change in unrealized. The cycle starts from the C/F at Close Rate.";
   return `Open quantity marked to LTP as of ${positionsAsOf ? formatDay(positionsAsOf) : "the latest trading day"}.`;
 }
@@ -46,6 +48,8 @@ export default function BackofficePage() {
   const [monthPage, setMonthPage] = useState(0);
 
   const filterKey = filterParams(filters).toString();
+  const mcx = filters.exchange === "MCX";
+  const api = mcx ? "/api/mcx/backoffice" : "/api/backoffice"; // MCX: same engine, its own C/F and net positions
 
   // Keep the URL in step with the filters (exchange, dates, symbol, instrument).
   useEffect(() => {
@@ -54,15 +58,15 @@ export default function BackofficePage() {
   const refresh = useCallback(() => setRefreshKey((value) => value + 1), []);
 
   const options = useRemote(
-    (signal) => requestJson(`/api/backoffice/options?${new URLSearchParams(filters.exchange ? { exchange: filters.exchange } : {})}`, { signal }),
+    (signal) => requestJson(`${api}/options?${new URLSearchParams(filters.exchange && !mcx ? { exchange: filters.exchange } : {})}`, { signal }),
     [filters.exchange, refreshKey],
   );
   const summary = useRemote(
-    (signal) => requestJson(`/api/backoffice/summary?${filterKey}`, { signal }),
+    (signal) => requestJson(`${api}/summary?${filterKey}`, { signal }),
     [filterKey, refreshKey],
   );
-  const daily = useReport("/api/backoffice/daily", mainTab === "daily", filters, dailySort, dailyPage, refreshKey);
-  const monthly = useReport("/api/backoffice/monthly", mainTab === "monthly", filters, monthSort, monthPage, refreshKey);
+  const daily = useReport(`${api}/daily`, mainTab === "daily", filters, dailySort, dailyPage, refreshKey);
+  const monthly = useReport(`${api}/monthly`, mainTab === "monthly", filters, monthSort, monthPage, refreshKey);
 
   const updateFilter = useCallback((name, value) => {
     setFilters((prev) => applyFilter(prev, name, value));
@@ -78,6 +82,7 @@ export default function BackofficePage() {
       <FilterBar filters={filters} options={options.data || { symbols: [], instruments: [] }}
         onChange={updateFilter} onReset={resetFilters} />
 
+      {mcx && <McxBars refreshKey={refreshKey} onImported={refresh} />}
       <ErrorMessage>{summary.error}</ErrorMessage>
       <SummaryCards summary={summary.data} loading={summary.loading} />
 
@@ -88,9 +93,11 @@ export default function BackofficePage() {
               <TabsTrigger key={value} value={value} className="px-3 text-xs"><Icon /> {label}</TabsTrigger>
             ))}
           </TabsList>
-          <span className="text-xs text-muted-foreground">{tabHint(mainTab, positionsAsOf)}</span>
+          <span className="text-xs text-muted-foreground">{tabHint(mainTab, positionsAsOf, mcx)}</span>
         </div>
-        {mainTab === "positions" ? (
+        {mainTab === "positions" && mcx ? (
+          <McxPositionsTable key={`${filterKey}|${positionsAsOf}`} filters={filters} asOf={positionsAsOf} refreshKey={refreshKey} />
+        ) : mainTab === "positions" ? (
           <PositionsTable key={`${filterKey}|${positionsAsOf}`} filters={filters} asOf={positionsAsOf} refreshKey={refreshKey} onChanged={refresh} />
         ) : mainTab === "monthly" ? (
           <MonthlyTable monthly={monthly} summary={summary.data} sort={monthSort} setSort={setMonthSort} page={monthPage} setPage={setMonthPage} />

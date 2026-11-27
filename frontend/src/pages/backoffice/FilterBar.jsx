@@ -7,7 +7,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 
 // Radix Select / ToggleGroup cannot use "" as a value, so "all" is this placeholder in the UI.
 const ALL = "__all";
-const EXCHANGES = [{ value: ALL, label: "All" }, { value: "NSE", label: "NSE" }, { value: "BSE", label: "BSE" }];
+// "All" is NSE + BSE; MCX has its own C/F and engine input, so it is shown on its own.
+const EXCHANGES = [{ value: ALL, label: "NSE + BSE" }, { value: "NSE", label: "NSE" }, { value: "BSE", label: "BSE" }, { value: "MCX", label: "MCX" }];
 
 function Field({ id, title, children }) {
   return (

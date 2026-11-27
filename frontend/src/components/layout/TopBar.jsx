@@ -1,4 +1,4 @@
-import { BarChart3, Gem, LayoutList } from "lucide-react";
+import { BarChart3, LayoutList } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { VIEWS } from "@/hooks/useHashView";
 import { cn } from "@/lib/utils";
@@ -7,7 +7,6 @@ import UserMenu from "./UserMenu";
 const PAGES = [
   { view: VIEWS.NET_POSITION, href: "#netposition", label: "Net Position", icon: LayoutList },
   { view: VIEWS.BACKOFFICE, href: "#backoffice", label: "Backoffice P&L", icon: BarChart3 },
-  { view: VIEWS.MCX, href: "#mcx", label: "MCX", icon: Gem },
 ];
 
 export default function TopBar({ view }) {
