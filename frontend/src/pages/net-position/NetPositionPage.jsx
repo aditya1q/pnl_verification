@@ -27,7 +27,7 @@ function initialParams() {
   };
 }
 
-function DateStrip({ year, month, viewDate, loadedDays, onPick }) {
+export function DateStrip({ year, month, viewDate, loadedDays, onPick }) {
   const daysInMonth = new Date(year, month + 1, 0).getDate();
   return (
     <div className="grid grid-cols-8 gap-1.5 sm:grid-cols-16" role="group" aria-label="Choose date">

@@ -1,0 +1,249 @@
+"""MCX Carry Forward: the broker's MCX Realised & Unrealised report of the C/F date."""
+import unittest
+import uuid
+from pathlib import Path
+
+from app.database import MongoStore
+from app.mcx import McxError, parse_report, to_positions
+
+XLS = Path(__file__).resolve().parents[1] / "data" / "mcx" / "MCX_MOP117_30-10-2026.XLS"
+HEADER = ["Client Code", "Security Name", "Option Type", "Strike Price", "Realised Qty", "Realised Buy Value",
+          "Realised Sell Value", "Realised P&L", "Unrealised Qty", "Unrealised Buy Value", "Unrealised Sell Value",
+          "Unrealised Value", "Close Rate", "Close Value", "Unrealised With Closing P&L", "Unrealised P&L",
+          "Realised+Unrealised", "MTM"]
+
+
+def report(rows, title=True, totals=None):
+    """Tab-separated report. rows: (security, opt, strike, real_qty, real_buy, real_sell, qty, u_buy, u_sell, close, close_value)."""
+    lines = []
+    if title:
+        lines += ["MCX Realised & Unrealised - Client: 30-10-2026-30-10-2026 ( )",
+                  "MCX Realised & Unrealised - Client: MOP117 (NCR1 )"]
+    lines.append("\t".join(HEADER))
+    sums = [0.0] * 6
+    for sec, opt, strike, rq, rb, rs, q, ub, us, close, cv in rows:
+        lines.append("\t".join(str(v) for v in ["MOP117", sec, opt, f"{strike:,.2f}", f"{rq:,.2f}", f"{rb:,.2f}",
+                                                 f"{rs:,.2f}", f"{rs - rb:,.2f}", f"{q:,.2f}", f"{ub:,.2f}", f"{us:,.2f}",
+                                                 f"{us - ub:,.2f}", f"{close:,.2f}", f"{cv:,.2f}", "0", "0", "0", "0"]))
+        sums = [a + b for a, b in zip(sums, [rq, rb, rs, q, ub, us])]
+    rq, rb, rs, q, ub, us = totals or sums
+    lines.append("\t".join(["TOTALS", "", "", "", f"{rq:,.2f}", f"{rb:,.2f}", f"{rs:,.2f}", "0", f"{q:,.2f}",
+                            f"{ub:,.2f}", f"{us:,.2f}", "0"]))
+    return ("\n".join(lines) + "\n").encode()
+
+
+GOLD = ("FUTCOMGOLD04DEC2026", "FF", 0, 20, 278530000, 284695125, -3, 0, 41834475, 138485, -41545500)
+SILVER100 = ("FUTCOMSILVER10026FEB2027", "FF", 0, 0, 0, 0, -60700, 0, 11877675.74, 1872, -11363040)
+OPTION = ("OPTFUTCRUDEOIL17NOV2026", "PE", 9000, 0, 0, 0, 11100, 1847276.29, 0, 155.4, 1724940)
+CLOSED = ("FUTCOMCRUDEOIL19NOV2026", "FF", 0, 100, 959933.33, 988800, 0, 0, 0, 9937, 0)
+
+
+class ParseTests(unittest.TestCase):
+    def test_tab_separated_report(self):
+        parsed = parse_report(report([GOLD, SILVER100, OPTION, CLOSED]), "MCX_MOP117_30-10-2026.txt")
+        self.assertEqual((parsed["as_of"], parsed["client"], len(parsed["rows"])), ("2026-10-30", "MOP117 / NCR1", 4))
+        positions = {p["underlying"]: p for p in to_positions(parsed)}
+        self.assertEqual(set(positions), {"GOLD", "SILVER100", "CRUDEOIL"})  # the closed contract is not carried
+        gold = positions["GOLD"]
+        self.assertEqual((gold["qty"], gold["price"], gold["multiplier"], gold["value"]), (-3, 138485, 100, 41545500))
+        self.assertEqual(positions["SILVER100"]["expiry"], "26 FEB 2027")
+        self.assertEqual((positions["CRUDEOIL"]["option_type"], positions["CRUDEOIL"]["strike"]), ("PE", 9000))
+
+    def test_date_from_file_name_without_title(self):
+        parsed = parse_report(report([GOLD], title=False), "MCX_MOP117_30-10-2026.txt")
+        self.assertEqual(parsed["as_of"], "2026-10-30")
+        with self.assertRaisesRegex(McxError, "report date not found"):
+            parse_report(report([GOLD], title=False), "MCX-net-position.txt")
+
+    def test_chosen_date_for_file_without_date(self):
+        parsed = parse_report(report([GOLD], title=False), "MCX-net-position.txt", "2026-10-30")
+        self.assertEqual((parsed["as_of"], parsed["date_from"]), ("2026-10-30", "2026-10-30"))
+        with self.assertRaisesRegex(McxError, "the file is for 2026-10-30, but 2026-11-13 was chosen"):
+            parse_report(report([GOLD]), "MCX_MOP117_30-10-2026.txt", "2026-11-13")
+
+    def test_totals_must_match(self):
+        with self.assertRaisesRegex(McxError, "do not add up"):
+            parse_report(report([GOLD], totals=[20, 278530000, 284695125, -4, 0, 41834475]), "x.txt")
+
+    def test_wrong_multiplier_is_refused(self):
+        wrong = GOLD[:-1] + (-415455,)  # Close Value as if GOLD were price x qty
+        with self.assertRaisesRegex(McxError, "multiplier for GOLD"):
+            parse_report(report([wrong]), "x.txt")
+
+    def test_unknown_commodity_is_refused(self):
+        cotton = ("FUTCOMCOTTON30NOV2026", "FF", 0, 0, 0, 0, 1, 50000, 0, 50000, 50000)
+        with self.assertRaisesRegex(McxError, "unknown MCX commodity: COTTON"):
+            parse_report(report([cotton]), "x.txt")
+
+    def test_duplicate_contract_is_refused(self):
+        with self.assertRaisesRegex(McxError, "duplicate contract"):
+            parse_report(report([GOLD, GOLD]), "x.txt")
+
+    def test_csv_xlsx_and_csv_saved_as_xls_read_the_same(self):
+        import csv as csv_module, io, openpyxl
+        rows = [line.split("	") for line in report([GOLD, SILVER100, OPTION, CLOSED]).decode().splitlines()]
+        text = io.StringIO()
+        csv_module.writer(text).writerows(rows)  # commas inside numbers get quoted, as Excel does
+        book = openpyxl.Workbook()
+        for row in rows:  # numbers as real numbers, as in a sheet typed or saved in Excel
+            book.active.append([float(v.replace(",", "")) if v.replace(",", "").replace(".", "", 1).lstrip("-").isdigit() else v for v in row])
+        xlsx = io.BytesIO()
+        book.save(xlsx)
+        expected = parse_report(report([GOLD, SILVER100, OPTION, CLOSED]), "MCX_MOP117_30-10-2026.txt")
+        for content, name in [(text.getvalue().encode(), "MCX_MOP117_30-10-2026.csv"),
+                              (text.getvalue().encode(), "MCX_MOP117_30-10-2026.XLS"),
+                              (xlsx.getvalue(), "MCX_MOP117_30-10-2026.xlsx")]:
+            self.assertEqual(parse_report(content, name), expected, name)
+
+    def test_html_saved_as_xls_is_refused(self):
+        with self.assertRaisesRegex(McxError, "web page"):
+            parse_report(b"<html><table><tr><td>x</td></tr></table></html>", "report.xls")
+
+    @unittest.skipUnless(XLS.exists(), "broker MCX .xls sample not present")
+    def test_real_report(self):
+        parsed = parse_report(XLS.read_bytes(), XLS.name)
+        positions = to_positions(parsed)
+        self.assertEqual((parsed["as_of"], len(parsed["rows"]), len(positions)), ("2026-10-30", 378, 277))
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        self.store = MongoStore(database=f"mcx_test_{uuid.uuid4().hex[:10]}")
+        try:
+            self.store.ping()
+        except Exception as exc:  # pragma: no cover - depends on the machine
+            self.store.close()
+            self.skipTest(f"MongoDB not available: {exc}")
+        self.store.indexes()
+
+    def tearDown(self):
+        self.store.client.drop_database(self.store.db.name)
+        self.store.close()
+
+    def test_import_replaces_and_leaves_nse_bse_alone(self):
+        nse = {"_id": "NSE|NIFTY03NOVOPT|03 NOV 2026|25000|CE", "exchange": "NSE", "as_of": "2026-10-30", "qty": 75}
+        self.store.backoffice.carry_forward.collection.insert_one(nse)
+        first = self.store.mcx.import_report(report([GOLD, SILVER100, OPTION]), "MCX_MOP117_30-10-2026.txt")
+        self.assertEqual((first["open_positions"], first["futures"], first["options"]), (3, 2, 1))
+        again = self.store.mcx.import_report(report([GOLD]), "MCX_MOP117_30-10-2026.txt")
+        self.assertEqual(again["open_positions"], 1)
+        self.assertEqual(self.store.mcx.collection.count_documents({}), 1)
+        self.assertEqual(list(self.store.backoffice.carry_forward.collection.find()), [nse])
+        self.assertEqual(self.store.backoffice.carry_forward.cutoffs(), {"NSE": "2026-10-30"})
+        status = self.store.mcx.status()
+        self.assertEqual((status[0]["exchange"], status[0]["as_of"], status[0]["positions"]), ("MCX", "2026-10-30", 1))
+        rows = self.store.mcx.rows("gold")
+        self.assertEqual((rows["total"], rows["totals"]["value"]), (1, 41545500))
+
+
+NETPOS_25 = Path(r"C:/Users/aditya/Downloads/B-117_25112026/B-117_25112026/NETPOSS25112026_MCX_B-117.txt")
+LOTS = {"GOLD": 100, "CRUDEOIL": 100, "SILVER100": 10}
+
+
+def net_position(day, rows, total_mtm=None):
+    """MCX Clientwise Net Position text for ``day`` (dd-mm-yyyy).
+    rows: (symbol, OPTYPE, strike, expiry dd-mm-yyyy, buy_qty, buy_value, sale_qty, sale_value, close)."""
+    lines = ["                 Clientwise Net Position                           Print Date : 26/11/2026",
+             f"             From : {day} To :{day}",
+             f"  MOTILAL OSWAL FINANCIAL SERVICES LIMITED(BRANCH)          Closing Rate Date: {day}",
+             "                 Exchange :     MCX                User ID : ", "",
+             "Exch   Symbol        OPTYPE STK    Expiry Date   Buy Qty         Buy Value     Sale Qty          Sale Value"
+             "   Net Qty         Net Value    AvgRate   ClosRate               MTM   Org.Client",
+             " MOP117      NCR1                                         Total Margin : ", ""]
+    sums = [0, 0.0, 0, 0.0, 0, 0.0, 0.0]
+    for sym, opt, strike, expiry, bq, bv, sq, sv, close in rows:
+        nq, nv = bq - sq, sv - bv
+        mtm = nv + nq * close * LOTS[sym]
+        avg = abs(nv / (nq * LOTS[sym])) if nq else 0
+        lines.append(f"MCX    {sym:<14} {opt}  {strike:9.2f} {expiry} {bq:9d} {bv:18.2f} {sq:11d} {sv:19.2f} {nq:9d} "
+                     f"{nv:17.2f} {avg:10.2f} {close:10.2f} {mtm:17.2f}")
+        sums = [a + b for a, b in zip(sums, [bq, bv, sq, sv, nq, nv, mtm])]
+    if total_mtm is not None:
+        sums[6] = total_mtm
+    bq, bv, sq, sv, nq, nv, mtm = sums
+    lines += ["", f"  Client Total        {bq} {bv:.2f} {sq} {sv:.2f} {nq} {nv:.2f}       {mtm:.2f}",
+              "        Brok:    0.00 Stax:   0.00  Stampduty:      28.62",
+              "        Turnover          2862075.00 Exposure :  13033.00 Ctt Amt   0.00      Net Amount :     -38.76"]
+    return ("\n".join(lines) + "\n").encode()
+
+
+GOLD_BUYBACK = ("GOLD", "FF", 0, "04-12-2026", 3, 41700000.0, 0, 0.0, 139000.0)  # buys back the C/F short 3 lots
+PE_ROUND_TRIP = ("CRUDEOIL", "PE", 9000, "17-11-2026", 1, 16000.0, 1, 16000.0, 160.0)
+
+
+class DailyTests(StoreTests):
+    def test_parse_checks_rows_totals_and_lot_sizes(self):
+        from app.mcx import parse_net_position
+        parsed = parse_net_position(net_position("02-11-2026", [GOLD_BUYBACK, PE_ROUND_TRIP]), "x.txt")
+        self.assertEqual((parsed["as_of"], parsed["client"], len(parsed["rows"])), ("2026-11-02", "MOP117 / NCR1", 2))
+        gold = parsed["rows"][0]
+        self.assertEqual((gold["expiry"], gold["option_type"], gold["strike"], gold["instrument_name"]),
+                         ("04 DEC 2026", "FX", 0, "FUTCOM"))
+        self.assertEqual(parsed["charges"]["stamp_duty"], 28.62)
+        with self.assertRaisesRegex(McxError, "Client Total mtm"):
+            parse_net_position(net_position("02-11-2026", [GOLD_BUYBACK], total_mtm=1), "x.txt")
+        bad = net_position("02-11-2026", [GOLD_BUYBACK]).decode().replace("139000.00", "13900.00").encode()  # ClosRate (and AvgRate)
+        with self.assertRaisesRegex(McxError, "lot size"):
+            parse_net_position(bad, "x.txt")
+        ranged = net_position("02-11-2026", [GOLD_BUYBACK]).replace(b"To :02-11-2026", b"To :03-11-2026")
+        with self.assertRaisesRegex(McxError, "single-day report"):
+            parse_net_position(ranged, "x.txt")
+        with self.assertRaisesRegex(McxError, "Realised & Unrealised report"):
+            parse_net_position(report([GOLD]), "MCX_MOP117_30-10-2026.txt")
+
+    @unittest.skipUnless(NETPOS_25.exists(), "broker MCX net position sample not present")
+    def test_real_net_position(self):
+        from app.mcx import parse_net_position
+        parsed = parse_net_position(NETPOS_25.read_bytes(), NETPOS_25.name)
+        self.assertEqual((parsed["as_of"], len(parsed["rows"]), float(parsed["totals"]["mtm"])), ("2026-11-25", 334, -9884))
+
+    def test_import_order_and_missing_days(self):
+        with self.assertRaisesRegex(McxError, "Carry Forward first"):
+            self.store.mcx_daily.import_report(net_position("02-11-2026", [GOLD_BUYBACK]), "x.txt")
+        self.store.mcx.import_report(report([GOLD, OPTION]), "MCX_MOP117_30-10-2026.txt")
+        with self.assertRaisesRegex(McxError, "on or before the MCX C/F date"):
+            self.store.mcx_daily.import_report(net_position("30-10-2026", [GOLD_BUYBACK]), "x.txt")
+        first = self.store.mcx_daily.import_report(net_position("02-11-2026", [GOLD_BUYBACK]), "x.txt")
+        self.assertEqual((first["previous"], first["missing_days"], first["open_positions"]), ("2026-10-30", [], 1))
+        third = self.store.mcx_daily.import_report(net_position("04-11-2026", [PE_ROUND_TRIP]), "x.txt")
+        self.assertEqual(third["missing_days"], ["2026-11-03"])
+        self.store.mcx_daily.import_report(net_position("04-11-2026", [PE_ROUND_TRIP]), "x.txt")
+        self.assertEqual(self.store.mcx_daily.collection.count_documents({}), 2)  # re-import replaces the day
+        rows = self.store.mcx_daily.rows("2026-11-04")
+        self.assertEqual((rows["total"], rows["totals"]["buy_value"], rows["rows"][0]["report_exchange"]), (1, 16000, "MCX"))
+        self.assertEqual([d["date"] for d in self.store.mcx_daily.days()], ["2026-11-04", "2026-11-02"])
+
+
+class EngineTests(StoreTests):
+    """MCX through the NSE / BSE Backoffice engine."""
+
+    def test_engine_pnl_and_expiry_settlement(self):
+        from app.backoffice import ReportFilters
+        from app.mcx import parse_mcx_bhavcopy
+        # C/F: GOLD short 3 lots at 138485; CRUDEOIL 9000 PE long 11100 units (111 lots) at 155.4.
+        self.store.mcx.import_report(report([GOLD, OPTION]), "MCX_MOP117_30-10-2026.txt")
+        # 02-11: GOLD short bought back at 139000; one PE lot sold and bought again at 160.
+        self.store.mcx_daily.import_report(net_position("02-11-2026", [GOLD_BUYBACK, PE_ROUND_TRIP]), "x.txt")
+        # 17-11 (the PE's expiry): the PE does not trade; another contract does.
+        other = ("SILVER100", "FF", 0, "26-02-2027", 1, 18720.0, 1, 18730.0, 1873.0)
+        self.store.mcx_daily.import_report(net_position("17-11-2026", [other]), "x.txt")
+        self.store.rebuild_mcx()
+        engine = self.store.mcx_backoffice
+        days = {r["date"]: r for r in engine.daily(ReportFilters(exchange="MCX"), limit=50)["rows"]}
+        # GOLD: 300 units (3 lots x 100) short at 138485 bought back at 139000 -> -154500.
+        # PE: the sold 100 units square off the C/F lot at 160 (+460); all 11100 units now marked at 160.
+        self.assertAlmostEqual(days["2026-11-02"]["realized_pnl"], -154500 + 460, places=2)
+        self.assertAlmostEqual(days["2026-11-02"]["mtm_pnl"], -154500 + 11100 * (160 - 155.4), places=2)
+        # Expiry without a bhavcopy: settled at the last broker close up to the expiry day (160).
+        self.assertAlmostEqual(days["2026-11-17"]["realized_pnl"], 11000 * (160 - 155.4) + 10, places=2)
+        self.assertEqual(days["2026-11-17"]["open_positions"], 0)
+        # An uploaded MCX bhavcopy wins over the broker close.
+        csv = (b"Date,Instrument Name,Symbol,Expiry Date,Option Type,Strike Price,Open,High,Low,Close\n"
+               b"17-Nov-2026,OPTFUT,CRUDEOIL,17NOV2026,PE,9000,0,0,0,148.5\n"
+               b"17-Nov-2026,FUTCOM,CRUDEOIL,18DEC2026,,0,0,0,0,9800\n")
+        self.assertEqual(len(parse_mcx_bhavcopy(csv, "mcx.csv")["rows"]), 1)  # only contracts expiring that day
+        result = self.store.mcx_settlements.import_bhavcopy(csv, "mcx.csv")
+        self.assertEqual((result["date"], result["settlements"]), ("2026-11-17", 1))
+        day = engine.daily(ReportFilters(exchange="MCX", date_from="2026-11-17"))["rows"][0]
+        self.assertAlmostEqual(day["realized_pnl"], 11000 * (148.5 - 155.4) + 100 * (148.5 - 160) + 10, places=2)
+        self.assertEqual(engine.summary(ReportFilters(exchange="MCX"))["cost_basis"], "CF_CLOSE")

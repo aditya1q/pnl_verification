@@ -1,4 +1,4 @@
-import { BarChart3, LayoutList } from "lucide-react";
+import { BarChart3, Gem, LayoutList } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { VIEWS } from "@/hooks/useHashView";
 import { cn } from "@/lib/utils";
@@ -7,6 +7,7 @@ import UserMenu from "./UserMenu";
 const PAGES = [
   { view: VIEWS.NET_POSITION, href: "#netposition", label: "Net Position", icon: LayoutList },
   { view: VIEWS.BACKOFFICE, href: "#backoffice", label: "Backoffice P&L", icon: BarChart3 },
+  { view: VIEWS.MCX, href: "#mcx", label: "MCX", icon: Gem },
 ];
 
 export default function TopBar({ view }) {
@@ -16,7 +17,7 @@ export default function TopBar({ view }) {
         <div className="grid size-8 place-items-center rounded-lg bg-primary font-display text-xs font-extrabold text-primary-foreground">TD</div>
         <div className="leading-tight">
           <div className="font-display text-sm font-extrabold">Trader Data</div>
-          <div className="hidden text-[11px] text-muted-foreground sm:block">NSE / BSE F&amp;O back office</div>
+          <div className="hidden text-[11px] text-muted-foreground sm:block">NSE / BSE F&amp;O · MCX back office</div>
         </div>
         <nav className="flex items-center gap-1 sm:ml-6" aria-label="Pages">
           {PAGES.map(({ view: target, href, label, icon: Icon }) => {

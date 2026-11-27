@@ -11,7 +11,9 @@ function Test-Port($port) { [bool](Get-NetTCPConnection -State Listen -LocalPort
 
 # 1. MongoDB on 27020
 if (Test-Port 27020) { "MongoDB  27020 already running" } else {
-    Start-Process "C:\Program Files\MongoDB\Server\8.0\bin\mongod.exe" -WindowStyle Hidden -ArgumentList `
+    $mongod = Get-ChildItem "C:\Program Files\MongoDB\Server\*\bin\mongod.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+    if (-not $mongod) { throw "mongod.exe not found under C:\Program Files\MongoDB\Server" }
+    Start-Process $mongod -WindowStyle Hidden -ArgumentList `
         "--port 27020 --bind_ip 127.0.0.1 --dbpath `"$mongo\db`" --logpath `"$mongo\mongod.log`" --logappend"
     "MongoDB  27020 started"
 }

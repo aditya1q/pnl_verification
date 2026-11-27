@@ -165,6 +165,167 @@ async def carry_forward_import(file: UploadFile = File(...)):
     return _with_store(action, "Carry Forward import failed")
 
 
+# --------------------------------------------------------------------------
+# MCX (kept separate from NSE / BSE)
+# --------------------------------------------------------------------------
+
+@app.get("/api/mcx/carry-forward")
+def mcx_carry_forward_status():
+    return _with_store(lambda store: store.mcx.status(), "Unable to read the MCX Carry Forward")
+
+
+@app.get("/api/mcx/carry-forward/positions")
+def mcx_carry_forward_positions(
+    search: str | None = Query(None, max_length=100),
+    sort: str = Query("contract", pattern="^(contract|qty|close_rate|value|unrealised_closing_pnl)$"),
+    order: str = Query("asc", pattern="^(asc|desc)$"),
+):
+    return _with_store(lambda store: store.mcx.rows((search or "").strip(), sort, order),
+                       "Unable to read the MCX Carry Forward")
+
+
+@app.post("/api/mcx/carry-forward")
+async def mcx_carry_forward_import(file: UploadFile = File(...), as_of: date | None = Query(None)):
+    """Import the broker's MCX Realised & Unrealised report of the C/F date as the MCX Carry Forward.
+
+    ``as_of`` is the C/F date, needed only when the file carries no date of its own."""
+    if not file.filename or not file.filename.lower().endswith((".xls", ".xlsx", ".txt", ".csv", ".tsv")):
+        raise HTTPException(status_code=400, detail="Upload the MCX Realised & Unrealised report (.xls).")
+    try:
+        content = await file.read()
+    finally:
+        await file.close()
+
+    def action(store):
+        store.indexes()
+        try:
+            result = store.mcx.import_report(content, file.filename, as_of.isoformat() if as_of else None)
+            store.rebuild_mcx()
+            return result
+        except CarryForwardError as exc:
+            raise HTTPException(status_code=422, detail=f"MCX Carry Forward not imported: {exc}") from exc
+
+    return _with_store(action, "MCX Carry Forward import failed")
+
+
+@app.get("/api/mcx/net-positions/days")
+def mcx_net_position_days():
+    return _with_store(lambda store: store.mcx_daily.days(), "Unable to read MCX net position days")
+
+
+@app.get("/api/mcx/net-positions")
+def mcx_net_positions(
+    trade_date: date = Query(...),
+    search: str | None = Query(None, max_length=100),
+    sort: str = Query("line", pattern="^(line|contract|realised_qty|realised_pnl|qty|close_rate|unrealised_closing_pnl|day_pnl|mtm)$"),
+    order: str = Query("asc", pattern="^(asc|desc)$"),
+    limit: int = Query(100, ge=1, le=1000),
+    skip: int = Query(0, ge=0),
+):
+    return _with_store(
+        lambda store: make_json_safe(store.mcx_daily.rows(trade_date.isoformat(), (search or "").strip(), sort, order, limit, skip)),
+        "Unable to read the MCX net position")
+
+
+@app.post("/api/mcx/net-positions")
+async def mcx_net_position_import(file: UploadFile = File(...), as_of: date | None = Query(None)):
+    """Import one day's MCX Clientwise Net Position (replaces that day) and rebuild the engine input."""
+    if not file.filename or not file.filename.lower().endswith((".xls", ".xlsx", ".txt", ".csv", ".tsv")):
+        raise HTTPException(status_code=400, detail="Upload the day's MCX net position (.txt, .xls, .xlsx or .csv).")
+    try:
+        content = await file.read()
+    finally:
+        await file.close()
+
+    def action(store):
+        store.indexes()
+        try:
+            result = store.mcx_daily.import_report(content, file.filename, as_of.isoformat() if as_of else None)
+            store.rebuild_mcx()
+            return result
+        except CarryForwardError as exc:
+            raise HTTPException(status_code=422, detail=f"MCX net position not imported: {exc}") from exc
+
+    return _with_store(action, "MCX net position import failed")
+
+
+# MCX P&L by the NSE / BSE engine (broker method, day-lots FIFO, expiry settlement).
+def mcx_filters(
+    date_from: date | None = Query(None),
+    date_to: date | None = Query(None),
+    symbol: str | None = Query(None, max_length=100),
+    instrument: str | None = Query(None, max_length=50),
+) -> ReportFilters:
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(status_code=400, detail="'From' date must be on or before 'To' date.")
+    return ReportFilters(exchange="MCX", date_from=date_from.isoformat() if date_from else None,
+                         date_to=date_to.isoformat() if date_to else None,
+                         symbol=(symbol or "").strip() or None, instrument=(instrument or "").strip() or None)
+
+
+@app.get("/api/mcx/backoffice/options")
+def mcx_backoffice_options():
+    return _with_store(lambda store: store.mcx_backoffice.filter_options(), "Unable to read MCX filters")
+
+
+@app.get("/api/mcx/backoffice/summary")
+def mcx_backoffice_summary(filters: ReportFilters = Depends(mcx_filters)):
+    return _with_store(lambda store: store.mcx_backoffice.summary(filters), "Unable to build the MCX P&L summary")
+
+
+@app.get("/api/mcx/backoffice/daily")
+def mcx_backoffice_daily(filters: ReportFilters = Depends(mcx_filters), sort: str = Query("date"),
+                         order: str = Query("desc", pattern="^(asc|desc)$"),
+                         limit: int = Query(50, ge=1, le=500), skip: int = Query(0, ge=0)):
+    if sort not in DAILY_SORT_FIELDS:
+        raise HTTPException(status_code=400, detail=f"Unsupported sort field: {sort}")
+    return _with_store(lambda store: store.mcx_backoffice.daily(filters, sort, order, limit, skip),
+                       "Unable to build the MCX day-wise P&L")
+
+
+@app.get("/api/mcx/backoffice/monthly")
+def mcx_backoffice_monthly(filters: ReportFilters = Depends(mcx_filters), sort: str = Query("month"),
+                           order: str = Query("desc", pattern="^(asc|desc)$"),
+                           limit: int = Query(50, ge=1, le=500), skip: int = Query(0, ge=0)):
+    if sort not in MONTHLY_SORT_FIELDS:
+        raise HTTPException(status_code=400, detail=f"Unsupported sort field: {sort}")
+    return _with_store(lambda store: store.mcx_backoffice.monthly(filters, sort, order, limit, skip),
+                       "Unable to build the MCX month-wise P&L")
+
+
+@app.get("/api/mcx/backoffice/positions")
+def mcx_backoffice_positions(filters: ReportFilters = Depends(mcx_filters), as_of: date | None = Query(None),
+                             sort: str = Query("unrealized_pnl"), order: str = Query("asc", pattern="^(asc|desc)$"),
+                             limit: int = Query(50, ge=1, le=500), skip: int = Query(0, ge=0)):
+    if sort not in POSITION_SORT_FIELDS:
+        raise HTTPException(status_code=400, detail=f"Unsupported sort field: {sort}")
+    return _with_store(lambda store: store.mcx_backoffice.position_rows(
+        filters, as_of.isoformat() if as_of else None, sort, order, limit, skip), "Unable to load MCX open positions")
+
+
+@app.get("/api/mcx/bhavcopy")
+def mcx_bhavcopy_status():
+    return _with_store(lambda store: make_json_safe(store.mcx_settlements.status()), "Unable to read MCX bhavcopy status")
+
+
+@app.post("/api/mcx/bhavcopy")
+async def mcx_bhavcopy_upload(file: UploadFile = File(...)):
+    """Upload the MCX bhavcopy (.csv from mcxindia.com) of an expiry day: settlement prices for the engine."""
+    try:
+        content = await file.read()
+    finally:
+        await file.close()
+
+    def action(store):
+        store.indexes()
+        try:
+            return make_json_safe(store.mcx_settlements.import_bhavcopy(content, file.filename))
+        except CarryForwardError as exc:
+            raise HTTPException(status_code=422, detail=f"MCX bhavcopy not imported: {exc}") from exc
+
+    return _with_store(action, "MCX bhavcopy import failed")
+
+
 @app.get("/api/backoffice/opening-pnl")
 def opening_pnl_status():
     return _with_store(lambda store: make_json_safe(store.backoffice.opening_pnl.summary() or {}),
