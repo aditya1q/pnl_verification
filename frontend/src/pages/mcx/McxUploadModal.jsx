@@ -71,7 +71,36 @@ export function McxUploadModal({ open, onClose, onImported }) {
 
 // Upload dialog for MCX bhavcopies (one or many days): each day's Close of every contract, so open
 // contracts not traded that day are valued at that day's price. Calls onImported() after any import.
-export function McxBhavcopyModal({ open, onClose, onImported }) {
+export function McxBhavcopyModal(props) {
+  return (
+    <McxFilesModal {...props} url="/api/mcx/bhavcopy" id="mcx-bhav-file" title="Upload MCX bhavcopy" choose="Choose MCX bhavcopy"
+      description="MCX bhavcopy for one or more days (e.g. Bhavcopy_MCX_CO_0_0_0_20261102_F_0000.csv). Its closing price values open contracts the broker gave no closing price for that day. The date is read from the file."
+      summarize={(r) => `${quantity(r.closes)} closing prices${r.settlements ? ` · ${quantity(r.settlements)} expiring` : ""}`} />
+  );
+}
+
+// Upload dialog for the broker's MCX Realised & Unrealised report (e.g. MCX_MOP117_30-11-2026.XLS): the
+// broker's Close Rate of every open contract that day, which wins over the bhavcopy, and a check of the
+// app's open quantities against the broker's.
+export function McxRuModal(props) {
+  return (
+    <McxFilesModal {...props} url="/api/mcx/ru-closes" id="mcx-ru-file" title="Upload broker MCX R&U" choose="Choose MCX R&U report"
+      description="The broker's MCX Realised & Unrealised report for one or more days (e.g. MCX_MOP117_30-11-2026.XLS). Its Close Rates are used before the bhavcopy, and open quantities are checked against the broker's. The date is the report's end date."
+      summarize={(r) => `${quantity(r.open_positions ?? r.contracts)} broker closes${r.check ? ` · qty ${r.check.mismatches ? `${quantity(r.check.mismatches)} mismatches` : "matches"}` : ""}`} />
+  );
+}
+
+// Upload dialog for option expiry days' MCX trade-wise files (e.g. MCX_B-117_20112026.csv): the ITM options
+// still open at expiry (net position minus the exchange trades) devolve into futures at that day's close.
+export function McxTradeFileModal(props) {
+  return (
+    <McxFilesModal {...props} url="/api/mcx/devolvements/trade-file" id="mcx-trade-file" title="Upload expiry-day trade file" choose="Choose MCX trade file"
+      description="The trade-wise MCX file of an option expiry day (e.g. MCX_B-117_20112026.csv), uploaded after that day's net position. ITM options open at expiry are converted into futures at the day's futures close, as the broker books them. The date is read from the file."
+      summarize={(r) => r.devolved?.length ? r.devolved.map((d) => `${d.contract} ${d.buy_lots ? `+${d.buy_lots}` : ""}${d.sell_lots ? ` -${d.sell_lots}` : ""} lots`).join(" · ") : (r.note || "no ITM option open at expiry")} />
+  );
+}
+
+function McxFilesModal({ open, onClose, onImported, url, id, title, description, choose, summarize }) {
   const [files, setFiles] = useState([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -81,13 +110,13 @@ export function McxBhavcopyModal({ open, onClose, onImported }) {
 
   async function handleSubmit(event) {
     event.preventDefault();
-    if (!files.length) { setError("Choose the MCX bhavcopy file(s)."); return; }
+    if (!files.length) { setError("Choose the file(s)."); return; }
     setBusy(true); setError("");
     const imported = [];
     try {
       for (const file of files) {
         try {
-          imported.push({ name: file.name, ...(await uploadFile("/api/mcx/bhavcopy", file)) });
+          imported.push({ name: file.name, ...(await uploadFile(url, file)) });
         } catch (err) {
           imported.push({ name: file.name, error: err.message || "Unable to import the file." });
         }
@@ -103,20 +132,20 @@ export function McxBhavcopyModal({ open, onClose, onImported }) {
       <DialogContent className="sm:max-w-md" showCloseButton={!busy}>
         <form onSubmit={handleSubmit} className="grid gap-4">
           <DialogHeader>
-            <DialogTitle>Upload MCX bhavcopy</DialogTitle>
-            <DialogDescription>MCX bhavcopy for one or more days (e.g. Bhavcopy_MCX_CO_0_0_0_20261102_F_0000.csv). Its closing price values open contracts that were not traded that day. The date is read from the file.</DialogDescription>
+            <DialogTitle>{title}</DialogTitle>
+            <DialogDescription>{description}</DialogDescription>
           </DialogHeader>
           <div className="grid gap-2">
-            <Label htmlFor="mcx-bhav-file">Bhavcopy files</Label>
-            <label htmlFor="mcx-bhav-file"
+            <Label htmlFor={id}>Files</Label>
+            <label htmlFor={id}
               className={cn("flex cursor-pointer items-center gap-3 rounded-lg border border-dashed p-4 transition-colors hover:bg-accent",
                 files.length ? "border-primary/40 bg-accent" : "bg-muted/40")}>
-              <input id="mcx-bhav-file" type="file" multiple accept=".csv,.txt,.xls,.xlsx" className="sr-only"
+              <input id={id} type="file" multiple accept=".csv,.txt,.xls,.xlsx" className="sr-only"
                 onChange={(event) => setFiles(Array.from(event.target.files || []))} />
               <span className="grid size-9 shrink-0 place-items-center rounded-md bg-primary/10 text-primary"><FileUp className="size-5" /></span>
               <span className="flex min-w-0 flex-col">
-                <span className="truncate text-sm font-medium">{files.length ? (files.length === 1 ? files[0].name : `${files.length} files`) : "Choose MCX bhavcopy"}</span>
-                <span className="text-xs text-muted-foreground">CSV; several days at once is fine. Re-uploading a day replaces it.</span>
+                <span className="truncate text-sm font-medium">{files.length ? (files.length === 1 ? files[0].name : `${files.length} files`) : choose}</span>
+                <span className="text-xs text-muted-foreground">Several days at once is fine. Re-uploading a day replaces it.</span>
               </span>
             </label>
           </div>
@@ -124,7 +153,7 @@ export function McxBhavcopyModal({ open, onClose, onImported }) {
             <div className="max-h-48 divide-y overflow-auto rounded-lg border">
               {done.map((r) => (
                 <Detail key={r.name} label={r.error ? r.name : formatDate(r.date)} warn={Boolean(r.error)}>
-                  {r.error || `${quantity(r.closes)} closing prices${r.settlements ? ` · ${quantity(r.settlements)} expiring` : ""}`}
+                  {r.error || summarize(r)}
                 </Detail>
               ))}
             </div>

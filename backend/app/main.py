@@ -382,6 +382,85 @@ async def mcx_bhavcopy_upload(file: UploadFile = File(...)):
     return _with_store(action, "MCX bhavcopy import failed")
 
 
+@app.get("/api/mcx/devolvements")
+def mcx_devolvements():
+    return _with_store(lambda store: make_json_safe(store.mcx_devolve.rows()), "Unable to read MCX devolvements")
+
+
+@app.post("/api/mcx/devolvements/trade-file")
+async def mcx_devolve_trade_file(file: UploadFile = File(...)):
+    """Upload an option expiry day's MCX trade-wise file (MCX_B-117_DDMMYYYY.csv): the ITM options open at
+    expiry (that day's net position minus the exchange trades) devolve into the underlying futures."""
+    try:
+        content = await file.read()
+    finally:
+        await file.close()
+
+    def action(store):
+        store.indexes()
+        try:
+            store.rebuild_mcx()  # futures closes of the day, broker first
+            result = store.mcx_devolve.import_trade_file(content, file.filename, store.mcx_futures_close)
+            store.rebuild_mcx()
+            return make_json_safe(result)
+        except CarryForwardError as exc:
+            raise HTTPException(status_code=422, detail=f"MCX trade file not imported: {exc}") from exc
+
+    return _with_store(action, "MCX trade file import failed")
+
+
+class McxPositionEvent(BaseModel):
+    date: date
+    underlying: str
+    kind: str = Field("DEVOLVE", description="DEVOLVE (ITM options -> futures) or DELIVERY (delivery allocation)")
+    symbol: str | None = Field(None, description="Futures contract (DELIVERY); DEVOLVE uses the nearest futures")
+    lots: int | None = Field(None, description="Net lots (+ bought / - sold); or give buy_lots / sell_lots")
+    buy_lots: int = 0
+    sell_lots: int = 0
+    note: str | None = None
+
+
+@app.post("/api/mcx/devolvements")
+def mcx_position_event(body: McxPositionEvent):
+    """Futures lots bought / sold at the day's futures close by an event the daily net position does not
+    show: ITM option devolvement or an MCX delivery allocation. Zero lots delete the entry."""
+    def action(store):
+        store.indexes()
+        try:
+            buy, sell = (max(body.lots, 0), max(-body.lots, 0)) if body.lots is not None else (body.buy_lots, body.sell_lots)
+            result = store.mcx_devolve.set_entry(body.date.isoformat(), body.underlying, buy, sell, body.kind.upper(),
+                                                 body.symbol, body.note)
+            store.rebuild_mcx()
+            return make_json_safe(result)
+        except CarryForwardError as exc:
+            raise HTTPException(status_code=422, detail=f"MCX position event not saved: {exc}") from exc
+
+    return _with_store(action, "MCX position event failed")
+
+
+class McxFinalPrice(BaseModel):
+    symbol: str
+    price: float = Field(description="Final settlement price; 0 deletes it")
+    note: str | None = None
+
+
+@app.get("/api/mcx/final-prices")
+def mcx_final_prices():
+    return _with_store(lambda store: make_json_safe(store.mcx_settlements.final_prices()), "Unable to read MCX final prices")
+
+
+@app.post("/api/mcx/final-prices")
+def mcx_final_price(body: McxFinalPrice):
+    """The exchange's final settlement price of a contract (e.g. a base metal's Due Date Rate)."""
+    def action(store):
+        try:
+            return make_json_safe(store.mcx_settlements.set_final_price(body.symbol.strip().upper(), body.price, body.note))
+        except CarryForwardError as exc:
+            raise HTTPException(status_code=422, detail=f"MCX final price not saved: {exc}") from exc
+
+    return _with_store(action, "MCX final price failed")
+
+
 @app.get("/api/backoffice/opening-pnl")
 def opening_pnl_status():
     return _with_store(lambda store: make_json_safe(store.backoffice.opening_pnl.summary() or {}),

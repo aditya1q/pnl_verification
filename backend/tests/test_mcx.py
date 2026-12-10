@@ -4,7 +4,7 @@ import uuid
 from pathlib import Path
 
 from app.database import MongoStore
-from app.mcx import McxError, parse_report, to_positions
+from app.mcx import RU_COLLECTION, McxError, parse_report, to_positions
 
 XLS = Path(__file__).resolve().parents[1] / "data" / "mcx" / "MCX_MOP117_30-10-2026.XLS"
 HEADER = ["Client Code", "Security Name", "Option Type", "Strike Price", "Realised Qty", "Realised Buy Value",
@@ -254,13 +254,14 @@ class EngineTests(StoreTests):
         # Expiry without a bhavcopy: settled at the last broker close up to the expiry day (160).
         self.assertAlmostEqual(days["2026-11-17"]["realized_pnl"], 11000 * (160 - 155.4) + 10, places=2)
         self.assertEqual(days["2026-11-17"]["open_positions"], 0)
-        # An uploaded MCX bhavcopy wins over the broker close.
+        # The PE has no broker close on its expiry day: the expiry-day bhavcopy Close settles it.
         csv = (b"Date,Instrument Name,Symbol,Expiry Date,Option Type,Strike Price,Open,High,Low,Close\n"
                b"17-Nov-2026,OPTFUT,CRUDEOIL,17NOV2026,PE,9000,0,0,0,148.5\n"
                b"17-Nov-2026,FUTCOM,CRUDEOIL,18DEC2026,,0,0,0,0,9800\n")
         self.assertEqual(len(parse_mcx_bhavcopy(csv, "mcx.csv")["rows"]), 1)  # only contracts expiring that day
         result = self.store.mcx_settlements.import_bhavcopy(csv, "mcx.csv")
         self.assertEqual((result["date"], result["settlements"]), ("2026-11-17", 1))
+        self.store.rebuild_mcx()
         day = engine.daily(ReportFilters(exchange="MCX", date_from="2026-11-17"))["rows"][0]
         self.assertAlmostEqual(day["realized_pnl"], 11000 * (148.5 - 155.4) + 100 * (148.5 - 160) + 10, places=2)
         self.assertEqual(engine.summary(ReportFilters(exchange="MCX"))["cost_basis"], "CF_CLOSE")
@@ -288,7 +289,7 @@ class EngineTests(StoreTests):
         self.assertEqual((check["checked"], check["mismatches"]), (2, 0))
         self.assertEqual([d["date"] for d in self.store.mcx_ru.days()], ["2026-11-02"])
 
-        # The day's MCX bhavcopy Close wins over the R&U Close Rate and the net position's ClosRate.
+        # The broker's close (net position ClosRate, then R&U Close Rate) wins over the bhavcopy Close.
         csv = (b"Date,Instrument Name,Symbol,Expiry Date,Option Type,Strike Price,Open,High,Low,Close\n"
                b"02-Nov-2026,FUTCOM,GOLD,04DEC2026,,0,0,0,0,139100\n"
                b"02-Nov-2026,OPTFUT,CRUDEOIL,17NOV2026,PE,9000,0,0,0,161\n"
@@ -296,4 +297,81 @@ class EngineTests(StoreTests):
         result = self.store.mcx_settlements.import_bhavcopy(csv, "mcx.csv")
         self.assertEqual((result["date"], result["closes"], result["settlements"]), ("2026-11-02", 3, 0))
         self.store.rebuild_mcx()
-        self.assertAlmostEqual(day()["mtm_pnl"], -300 * (139100 - 138485) + 11100 * (161 - 155.4), places=2)
+        self.assertAlmostEqual(day()["mtm_pnl"], -300 * (139000 - 138485) + 11100 * (160 - 155.4), places=2)
+        # Without the R&U, GOLD (not traded that day) takes the bhavcopy Close; the PE keeps its ClosRate.
+        self.store.db[RU_COLLECTION].delete_many({})
+        self.store.rebuild_mcx()
+        self.assertAlmostEqual(day()["mtm_pnl"], -300 * (139100 - 138485) + 11100 * (160 - 155.4), places=2)
+
+
+def trade_file(day, rows):
+    """MCX trade-wise file (no header). rows: (COF / FUO, symbol, expiry yyyy-mm-dd, strike, CE / PE / '', B / S, lots, price)."""
+    lines = []
+    for inst, sym, expiry, strike, opt, side, lots, price in rows:
+        cells = [day, day, "CO", "MCXCCL", "MCX", "1", "1", inst, "1", "", sym, "", expiry, expiry, f"{strike:.2f}", opt,
+                 sym, "P", "1", "", "", "", "", "", side, str(lots), str(lots), f"{price}", "1", "OR"]
+        lines.append(",".join(cells))
+    return ("\n".join(lines) + "\n").encode()
+
+
+class DevolveTests(StoreTests):
+    """ITM options open at expiry devolve into the underlying futures at that day's futures close."""
+
+    def setUp(self):
+        super().setUp()
+        # C/F: CRUDEOIL 9000 PE long 111 lots. 17-11 (its expiry, futures at 8800): the net position closes it
+        # at intrinsic 200; 19-11: the futures expire at 8700.
+        self.store.mcx.import_report(report([OPTION]), "MCX_MOP117_30-10-2026.txt")
+        pe_close = ("CRUDEOIL", "PE", 9000, "17-11-2026", 0, 0.0, 111, 111 * 100 * 200.0, 200.0)
+        fut = lambda price: ("CRUDEOIL", "FF", 0, "19-11-2026", 1, 100 * price, 1, 100 * price, price)
+        self.store.mcx_daily.import_report(net_position("17-11-2026", [pe_close, fut(8800.0)]), "x.txt")
+        self.store.mcx_daily.import_report(net_position("19-11-2026", [fut(8700.0)]), "x.txt")
+        self.store.rebuild_mcx()
+
+    def days(self):
+        from app.backoffice import ReportFilters
+        rows = self.store.mcx_backoffice.daily(ReportFilters(exchange="MCX"), limit=50)["rows"]
+        return {r["date"]: r["realized_pnl"] for r in rows}
+
+    def test_without_devolvement_the_futures_leg_is_missing(self):
+        days = self.days()
+        self.assertAlmostEqual(days["2026-11-17"], 11100 * (200 - 155.4), places=2)
+        self.assertAlmostEqual(days["2026-11-19"], 0, places=2)
+
+    def test_trade_file_gives_the_expiry_close_out(self):
+        # The exchange trades of 17-11: only the futures round trip; the PE sale is the expiry close-out.
+        content = trade_file("2026-11-17", [("COF", "CRUDEOIL", "2026-11-19", 0, "", "B", 1, 8800),
+                                            ("COF", "CRUDEOIL", "2026-11-19", 0, "", "S", 1, 8800)])
+        self.store.rebuild_mcx()
+        result = self.store.mcx_devolve.import_trade_file(content, "MCX_B-117_17112026.csv", self.store.mcx_futures_close)
+        self.assertEqual(result["devolved"][0]["sell_lots"], 111)  # long PE -> short futures
+        self.assertEqual(result["devolved"][0]["contract"], "CRUDEOIL19NOVFUT")
+        self.store.rebuild_mcx()
+        days = self.days()
+        self.assertAlmostEqual(days["2026-11-17"], 11100 * (200 - 155.4), places=2)
+        self.assertAlmostEqual(days["2026-11-19"], 11100 * (8800 - 8700), places=2)  # short at 8800, settled 8700
+
+    def test_manual_lots_and_delete(self):
+        self.store.mcx_devolve.set_lots("2026-11-17", "CRUDEOIL", -111)
+        self.store.rebuild_mcx()
+        self.assertAlmostEqual(self.days()["2026-11-19"], 11100 * 100, places=2)
+        self.store.mcx_devolve.set_lots("2026-11-17", "CRUDEOIL", 0)
+        self.store.rebuild_mcx()
+        self.assertAlmostEqual(self.days()["2026-11-19"], 0, places=2)
+
+    def test_gross_lots_delivery_and_final_price(self):
+        # Gross devolvement: 150 bought, 261 sold = net -111 lots; P&L as the net, quantities as booked.
+        self.store.mcx_devolve.set_entry("2026-11-17", "CRUDEOIL", 150, 261)
+        self.store.rebuild_mcx()
+        self.assertAlmostEqual(self.days()["2026-11-19"], 11100 * 100, places=2)
+        # The exchange's final settlement price beats the broker's expiry-day close.
+        self.store.mcx_settlements.set_final_price("CRUDEOIL19NOVFUT", 8600)
+        self.store.rebuild_mcx()
+        self.assertAlmostEqual(self.days()["2026-11-19"], 11100 * 200, places=2)
+        self.store.mcx_settlements.set_final_price("CRUDEOIL19NOVFUT", 0)
+        # A delivery allocation of the futures itself: 1 more lot sold at the day's close (8800).
+        self.store.mcx_devolve.set_entry("2026-11-17", "CRUDEOIL", 0, 1, "DELIVERY", "CRUDEOIL19NOVFUT")
+        self.store.rebuild_mcx()
+        self.assertAlmostEqual(self.days()["2026-11-19"], 11200 * 100, places=2)
+        with self.assertRaisesRegex(McxError, "kind must be"):
+            self.store.mcx_devolve.set_entry("2026-11-17", "CRUDEOIL", 1, 0, "OTHER")

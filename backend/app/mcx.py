@@ -25,7 +25,7 @@ import re
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
-from pymongo import ASCENDING
+from pymongo import ASCENDING, DESCENDING
 
 from .backoffice import Backoffice, ReportFilters, normalize_strike
 from .carry_forward import MONTHS, CarryForwardError, CarryForwardStore, _strike, _symbol
@@ -829,6 +829,7 @@ class McxSettlementStore:
     """Expiry-day settlement prices for the engine: an uploaded MCX bhavcopy, else the broker's expiry-day Close Rate."""
 
     def __init__(self, db):
+        self.db = db
         self.settlements = db["mcx_settlements"]
         self.files = db["mcx_bhavcopy_files"]
         self.closes = db[BHAV_CLOSE_COLLECTION]
@@ -878,13 +879,37 @@ class McxSettlementStore:
             self.settlements.insert_many(docs)
 
     def settlement_prices(self, upto=None):
-        """{(exchange, symbol, expiry, strike, option_type): (date, price)}; the bhavcopy wins over the broker close."""
+        """{(exchange, symbol, expiry, strike, option_type): (date, price)}. The rebuilt BROKER_CLOSE price
+        (broker close first, bhavcopy Close where the broker had none) wins over the bhavcopy's own rows."""
         query = {"date": {"$lte": upto}} if upto else {}
         found = {}
-        for d in self.settlements.find(query).sort("source", ASCENDING):  # "BHAVCOPY" sorts before "BROKER_CLOSE"
+        docs = sorted(self.settlements.find(query), key=lambda d: SETTLE_RANK.get(d["source"], 9))
+        for d in docs:  # FINAL, then BROKER_CLOSE, then BHAVCOPY
             key = (EXCHANGE, d["symbol"], d["expiry"], normalize_strike(d["strike"]), d["option_type"])
             found.setdefault(key, (d["date"], d["price"]))
         return found
+
+    def set_final_price(self, symbol, price, note=None):
+        """The exchange's final settlement price of a futures contract (e.g. a base metal's Due Date Rate),
+        used at its expiry before the broker's and the bhavcopy's close. price 0 deletes it."""
+        ref = self.db["mcx_net_positions"].find_one({"symbol": symbol}) or self.db["mcx_carry_forward"].find_one(
+            {"symbol": symbol})
+        if not ref:
+            raise McxError(f"unknown MCX contract {symbol}.")
+        _id = "|".join(["FINAL", symbol, ref["expiry"]])
+        if not price:
+            self.settlements.delete_one({"_id": _id})
+            return {"symbol": symbol, "deleted": True}
+        doc = {"_id": _id, "exchange": EXCHANGE, "symbol": symbol, "expiry": ref["expiry"],
+               "strike": ref.get("strike") or 0, "option_type": ref.get("option_type"),
+               "underlying": ref["underlying"], "date": _expiry_iso(ref["expiry"]), "price": float(price),
+               "source": "FINAL", "source_file": note, "imported_at": datetime.now(timezone.utc).replace(tzinfo=None)}
+        self.settlements.replace_one({"_id": _id}, doc, upsert=True)
+        return {"symbol": symbol, "date": doc["date"], "price": doc["price"]}
+
+    def final_prices(self):
+        return [{k: d.get(k) for k in ("symbol", "expiry", "date", "price", "source_file")}
+                for d in self.settlements.find({"source": "FINAL"}).sort("date", ASCENDING)]
 
     def status(self):
         return list(self.files.find({}, {"_id": 0}).sort("date", -1))
@@ -957,6 +982,152 @@ class McxRuCloseStore:
         return {"checked": len(set(broker) | set(engine)), "mismatches": len(diffs), "examples": diffs[:5]}
 
 
+DEVOLVE_COLLECTION = "mcx_devolvements"
+EVENT_KINDS = ("DEVOLVE", "DELIVERY")
+# Expiry settlement price sources, best first: the exchange's final settlement price entered by hand (e.g. the
+# Due Date Rate of a delivery contract), the broker's close, the bhavcopy.
+SETTLE_RANK = {"FINAL": 0, "BROKER_CLOSE": 1, "BHAVCOPY": 2}
+# MCX trade-wise file (MCX_B-117_24112026.csv, no header): 0 trade date, 7 FinInstrmTp (COF / FUO),
+# 10 symbol, 12 expiry (YYYY-MM-DD), 14 strike, 15 CE / PE, 24 B / S, 25 qty (lots), 27 price.
+TRADE_COLS = {"date": 0, "instrument": 7, "symbol": 10, "expiry": 12, "strike": 14, "option_type": 15,
+              "side": 24, "qty": 25, "price": 27}
+
+
+def parse_trade_file(content, filename=None):
+    """{(underlying, expiry_iso, strike, CE/PE): [buy lots, sell lots]} of the option trades, and the date."""
+    text = content.decode("utf-8-sig", errors="replace") if isinstance(content, bytes) else content
+    totals, days = {}, set()
+    for cells in csv.reader(io.StringIO(text)):
+        if len(cells) <= TRADE_COLS["price"] or not re.match(r"\d{4}-\d\d-\d\d$", cells[0].strip()):
+            continue
+        days.add(cells[0].strip())
+        if cells[TRADE_COLS["instrument"]].strip() != "FUO":
+            continue
+        key = (cells[TRADE_COLS["symbol"]].strip().upper(), cells[TRADE_COLS["expiry"]].strip(),
+               float(cells[TRADE_COLS["strike"]] or 0), cells[TRADE_COLS["option_type"]].strip().upper())
+        side = cells[TRADE_COLS["side"]].strip().upper()
+        lots = int(float(cells[TRADE_COLS["qty"]] or 0))
+        pair = totals.setdefault(key, [0, 0])
+        pair[0 if side == "B" else 1] += lots
+    if len(days) != 1:
+        raise McxError(f"{filename or 'the file'} is not one day's MCX trade-wise file ({len(days)} trade dates).")
+    return days.pop(), totals
+
+
+class McxDevolveStore:
+    """ITM MCX options do not cash-settle: on the option's expiry day they devolve into the underlying
+    futures (long CE / short PE -> long futures, short CE / long PE -> short futures) at that day's
+    futures settlement price. The daily net position closes the option at intrinsic value but never
+    shows the futures leg, which the broker books and carries to the futures' own expiry.
+
+    One doc per (option expiry day, futures contract): buy / sell lots devolved into it. Sources: the
+    expiry day's trade-wise file (net position minus exchange trades = the expiry close-out, per
+    strike), or lots entered by hand (e.g. from the broker's contract note)."""
+
+    def __init__(self, db):
+        self.db = db
+        self.collection = db[DEVOLVE_COLLECTION]
+
+    def ensure_indexes(self):
+        self.collection.create_index([("date", ASCENDING)], name="ix_mcx_devolve_date")
+
+    def _futures(self, underlying, day, symbol=None):
+        """Identity of ``symbol`` if given, else the underlying's nearest futures expiring after ``day``."""
+        best = None
+        for coll in ("mcx_net_positions", "mcx_carry_forward"):
+            query = {"underlying": underlying, "instrument_name": {"$regex": "^FUT"}}
+            if symbol:
+                query["symbol"] = symbol
+            for doc in self.db[coll].find(query):
+                expiry = _expiry_iso(doc["expiry"])
+                if (expiry >= day if symbol else expiry > day) and (best is None or expiry < best[0]):
+                    best = (expiry, {f: doc.get(f) for f in IDENTITY})
+        if not best:
+            raise McxError(f"no {symbol or underlying} futures expiring on or after {day} in the net positions or the C/F.")
+        best[1].update(strike=0, option_type=best[1].get("option_type") or "FX", security=None)
+        return best[1]
+
+    def _save(self, day, underlying, buy_lots, sell_lots, source, source_file=None, detail=None, kind="DEVOLVE",
+              symbol=None):
+        fut = self._futures(underlying, day, symbol)
+        doc = {"_id": "|".join([day, fut["symbol"], fut["expiry"], kind]), "date": day, **fut, "exchange": EXCHANGE,
+               "kind": kind, "buy_lots": int(buy_lots), "sell_lots": int(sell_lots), "source": source,
+               "source_file": source_file, "detail": detail or [],
+               "imported_at": datetime.now(timezone.utc).replace(tzinfo=None)}
+        self.collection.replace_one({"_id": doc["_id"]}, doc, upsert=True)
+        return doc
+
+    def set_entry(self, day, underlying, buy_lots=0, sell_lots=0, kind="DEVOLVE", symbol=None, note=None):
+        """Futures lots bought / sold at ``day``'s futures close by an event the net position does not show:
+        DEVOLVE (ITM options of that expiry day -> the nearest futures; gross: long CE + short PE are bought,
+        short CE + long PE sold) or DELIVERY (an MCX delivery allocation closing part of ``symbol``'s open
+        position during its tender period). 0 / 0 deletes the entry."""
+        underlying = underlying.strip().upper()
+        if underlying not in LOT_SIZES:
+            raise McxError(f"unknown MCX underlying {underlying}.")
+        if kind not in EVENT_KINDS:
+            raise McxError(f"kind must be one of {', '.join(EVENT_KINDS)}.")
+        if int(buy_lots) < 0 or int(sell_lots) < 0:
+            raise McxError("buy and sell lots must not be negative.")
+        if not int(buy_lots) and not int(sell_lots):
+            fut = self._futures(underlying, day, symbol)
+            self.collection.delete_one({"_id": "|".join([day, fut["symbol"], fut["expiry"], kind])})
+            return {"date": day, "underlying": underlying, "kind": kind, "deleted": True}
+        doc = self._save(day, underlying, buy_lots, sell_lots, "MANUAL", note, kind=kind, symbol=symbol)
+        return {"date": day, "kind": kind, "contract": doc["symbol"], "buy_lots": doc["buy_lots"],
+                "sell_lots": doc["sell_lots"]}
+
+    def set_lots(self, day, underlying, lots, note=None):
+        """Net devolved lots (+ long futures / - short futures) for an underlying on an option expiry day."""
+        lots = int(lots)
+        return self.set_entry(day, underlying, max(lots, 0), max(-lots, 0), "DEVOLVE", note=note)
+
+    def import_trade_file(self, content, filename=None, futures_close=None):
+        """Expiry close-out per option = that day's net position minus the exchange trades. Only ITM
+        options devolve (strike vs the futures close that day, ``futures_close(underlying, day)``)."""
+        day, traded = parse_trade_file(content, filename)
+        rows = list(self.db["mcx_net_positions"].find({"trade_date": day, "instrument_name": {"$regex": "^OPT"},
+                                                      "expiry_date": day}))
+        if not rows:
+            return {"date": day, "devolved": [], "note": "no option expired on this day."}
+        per_underlying = {}
+        for row in rows:
+            key = (row["underlying"], day, float(row["strike"] or 0), row["option_type"])
+            buy_t, sell_t = traded.get(key, (0, 0))
+            close_buy = (row.get("buy_qty") or 0) - buy_t   # lots bought back = short positions closed
+            close_sell = (row.get("sell_qty") or 0) - sell_t  # lots sold off = long positions closed
+            if close_buy < 0 or close_sell < 0:
+                raise McxError(f"{row['symbol']} {row['strike']} {row['option_type']}: the trade file has more "
+                               f"trades than the {day} net position; is it the right client / day?")
+            position = close_sell - close_buy  # option position open at expiry (+ long)
+            if not position:
+                continue
+            fut_close = futures_close(row["underlying"], day) if futures_close else None
+            if fut_close is None:
+                raise McxError(f"no {row['underlying']} futures close on {day}; upload that day's net position or bhavcopy.")
+            strike = float(row["strike"] or 0)
+            itm = fut_close > strike if row["option_type"] == "CE" else fut_close < strike
+            if not itm:
+                continue
+            fut_lots = position if row["option_type"] == "CE" else -position
+            agg = per_underlying.setdefault(row["underlying"], {"buy": 0, "sell": 0, "detail": []})
+            agg["buy" if fut_lots > 0 else "sell"] += abs(fut_lots)
+            agg["detail"].append({"strike": strike, "option_type": row["option_type"], "option_lots": position,
+                                  "futures_lots": fut_lots})
+        self.collection.delete_many({"date": day, "kind": "DEVOLVE"})  # the trade file replaces hand entries
+        out = []
+        for underlying, agg in sorted(per_underlying.items()):
+            doc = self._save(day, underlying, agg["buy"], agg["sell"], "TRADE_FILE", filename, agg["detail"], "DEVOLVE")
+            out.append({"underlying": underlying, "contract": doc["symbol"], "buy_lots": agg["buy"],
+                        "sell_lots": agg["sell"], "detail": agg["detail"]})
+        return {"date": day, "devolved": out}
+
+    def rows(self):
+        return [{k: d.get(k) for k in ("date", "kind", "underlying", "symbol", "expiry", "buy_lots", "sell_lots", "price",
+                                       "source", "source_file", "detail")}
+                for d in self.collection.find().sort([("date", ASCENDING), ("symbol", ASCENDING)])]
+
+
 def rebuild_engine_inputs(db, cf_store, settlements):
     """Rebuild ``mcx_trades`` (each day's Buy / Sell per contract, in price units), ``mcx_market_prices``
     (the day's ClosRate, source BROKER_CLOSE) and the broker-close settlement prices from the daily
@@ -969,9 +1140,11 @@ def rebuild_engine_inputs(db, cf_store, settlements):
         settlements.replace_broker_closes([])
         return {}
     trade_docs, price_docs, closes = [], [], {}
-    # The day's MCX bhavcopy Close is the closing price of every contract that day; the net position's
-    # ClosRate and the R&U Close Rate are used only for days or contracts without a bhavcopy.
-    bhav = {}
+    # Closing price priority (user, 2026-12-10): the broker's close first (the day's net position
+    # ClosRate, then the R&U Close Rate), the MCX bhavcopy Close only for contracts the broker did not
+    # price that day. On expiry day the broker's ClosRate is its settlement price (it differs from the
+    # bhavcopy Close, e.g. CRUDEOIL 19NOV: 7767 vs 7869), so it also settles the expiring contract.
+    bhav, have = {}, set()
     for doc in db[BHAV_CLOSE_COLLECTION].find({"date": {"$gt": cf_date}}):
         bhav[(doc["date"], doc["symbol"], doc["expiry"], normalize_strike(doc["strike"]), doc["option_type"])] = doc
     for doc in db["mcx_net_positions"].find({"trade_date": {"$gt": cf_date}}).sort("trade_date", ASCENDING):
@@ -985,8 +1158,7 @@ def rebuild_engine_inputs(db, cf_store, settlements):
                                "report_buy_qty": doc.get("buy_qty"), "report_sell_qty": doc.get("sell_qty")})
         if (doc.get("close_rate") or 0) > 0:
             key = (doc["symbol"], doc["expiry"], normalize_strike(doc["strike"]), doc["option_type"])
-            if (day, *key) in bhav:
-                continue
+            have.add((day, *key))
             price_docs.append({**identity, "exchange": EXCHANGE, "date": day, "ltp": float(doc["close_rate"]),
                                "source": "BROKER_CLOSE", "source_file": doc.get("source_file")})
             if day <= _expiry_iso(doc["expiry"]):
@@ -997,6 +1169,31 @@ def rebuild_engine_inputs(db, cf_store, settlements):
         key = (doc["symbol"], doc["expiry"], normalize_strike(doc["strike"]), doc["option_type"])
         closes.setdefault(key, ({f: doc.get(f) for f in IDENTITY}, doc["as_of"], float(doc["price"]),
                                 doc.get("source_file")))
+    # The day's MCX R&U report gives the Close Rate of every open contract, also those not traded that
+    # day (absent from the day's net position); the net position's own ClosRate wins where both exist.
+    for doc in db[RU_COLLECTION].find({"date": {"$gt": cf_date}}).sort("date", ASCENDING):
+        day = doc["date"]
+        key = (doc["symbol"], doc["expiry"], normalize_strike(doc["strike"]), doc["option_type"])
+        if (day, *key) in have:
+            continue
+        have.add((day, *key))
+        identity = {f: doc.get(f) for f in IDENTITY}
+        price_docs.append({**identity, "exchange": EXCHANGE, "date": day, "ltp": doc["close_rate"],
+                           "source": "BROKER_CLOSE", "source_file": doc.get("source_file")})
+        if day <= _expiry_iso(doc["expiry"]) and (key not in closes or closes[key][1] < day):
+            closes[key] = (identity, day, doc["close_rate"], doc.get("source_file"))
+    # The bhavcopy Close only for contracts without a broker close that day (not traded, no R&U).
+    for (day, *key), doc in sorted(bhav.items()):
+        if (day, *key) in have:
+            continue
+        identity = {f: doc.get(f) for f in IDENTITY}
+        price_docs.append({**identity, "exchange": EXCHANGE, "date": day, "ltp": float(doc["close"]),
+                           "source": "BHAVCOPY", "source_file": doc.get("source_file")})
+        key = tuple(key)
+        if day <= _expiry_iso(doc["expiry"]) and (key not in closes or closes[key][1] < day):
+            closes[key] = (identity, day, float(doc["close"]), doc.get("source_file"))
+    # Settlement: the last close up to the expiry day (broker first on the same day), once a report on
+    # or after expiry is loaded. It wins over the bhavcopy's own settlement rows (settlement_prices).
     days = db["mcx_net_positions"].distinct("trade_date")
     last_day = max(days) if days else cf_date
     settle_docs = []
@@ -1006,27 +1203,20 @@ def rebuild_engine_inputs(db, cf_store, settlements):
             settle_docs.append({"_id": "|".join(["BROKER_CLOSE", *key]), **identity, "exchange": EXCHANGE,
                                 "date": expiry, "price": price, "price_date": day, "source": "BROKER_CLOSE",
                                 "source_file": source_file})
-    # The day's MCX R&U report gives the Close Rate of every open contract, also those not traded that
-    # day (absent from the day's net position); the net position's own ClosRate wins where both exist.
-    have = {(p["date"], p["symbol"], p["expiry"], normalize_strike(p["strike"]), p["option_type"]) for p in price_docs}
-    have |= set(bhav)
-    for doc in db[RU_COLLECTION].find({"date": {"$gt": cf_date}}).sort("date", ASCENDING):
-        day = doc["date"]
-        key = (doc["symbol"], doc["expiry"], normalize_strike(doc["strike"]), doc["option_type"])
-        if (day, *key) in have:
-            continue
-        identity = {f: doc.get(f) for f in IDENTITY}
-        price_docs.append({**identity, "exchange": EXCHANGE, "date": day, "ltp": doc["close_rate"],
-                           "source": "BROKER_CLOSE", "source_file": doc.get("source_file")})
-        if day <= _expiry_iso(doc["expiry"]) and (key not in closes or closes[key][1] < day):
-            closes[key] = (identity, day, doc["close_rate"], doc.get("source_file"))
-    for (day, *key), doc in sorted(bhav.items()):
-        identity = {f: doc.get(f) for f in IDENTITY}
-        price_docs.append({**identity, "exchange": EXCHANGE, "date": day, "ltp": float(doc["close"]),
-                           "source": "BHAVCOPY", "source_file": doc.get("source_file")})
-        key = tuple(key)
-        if day <= _expiry_iso(doc["expiry"]) and (key not in closes or closes[key][1] <= day):
-            closes[key] = (identity, day, float(doc["close"]), doc.get("source_file"))
+    # Devolved ITM options: a futures buy / sell on the option expiry day at that day's futures close.
+    day_close = {(d["date"], d["symbol"], d["expiry"]): d["ltp"] for d in price_docs
+                 if d.get("instrument_name", "").startswith("FUT")}
+    for doc in db[DEVOLVE_COLLECTION].find({"date": {"$gt": cf_date}}):
+        price = day_close.get((doc["date"], doc["symbol"], doc["expiry"]))
+        if price is None:
+            continue  # no futures close that day yet: applied once the day's net position / bhavcopy is in
+        lot = LOT_SIZES.get(doc["underlying"]) or 1
+        buy, sell = _units(doc["buy_lots"], lot), _units(doc["sell_lots"], lot)
+        db[DEVOLVE_COLLECTION].update_one({"_id": doc["_id"]}, {"$set": {"price": price}})
+        trade_docs.append({**{f: doc.get(f) for f in IDENTITY}, "exchange": EXCHANGE, "trade_date": doc["date"],
+                           "multiplier": lot, "buy_qty": buy, "buy_value": buy * price, "sell_qty": sell,
+                           "sell_value": sell * price, "report_buy_qty": doc["buy_lots"],
+                           "report_sell_qty": doc["sell_lots"], "devolved": True})
     if trade_docs:
         trades.insert_many(trade_docs)
     if price_docs:

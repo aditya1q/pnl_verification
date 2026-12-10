@@ -8,7 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { readHashParams, VIEWS, writeHashParams } from "@/hooks/useHashView";
 import { cn } from "@/lib/utils";
-import { McxBhavcopyModal, McxUploadModal, McxUploadResultModal } from "@/pages/mcx/McxUploadModal";
+import { McxBhavcopyModal, McxRuModal, McxTradeFileModal, McxUploadModal, McxUploadResultModal } from "@/pages/mcx/McxUploadModal";
 import { dateString, MONTH_NAMES, today } from "@/utils/dates";
 import { PAGE_SIZE } from "./columns";
 import NetPositionTable from "./NetPositionTable";
@@ -64,6 +64,8 @@ export default function NetPositionPage() {
   const [uploadResult, setUploadResult] = useState(null);
   const [mcxResult, setMcxResult] = useState(null);
   const [bhavOpen, setBhavOpen] = useState(false);
+  const [ruOpen, setRuOpen] = useState(false);
+  const [tradeOpen, setTradeOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState(null);
   const [dataError, setDataError] = useState("");
@@ -156,6 +158,8 @@ export default function NetPositionPage() {
               <SelectTrigger size="sm" className="w-[88px]" aria-label="Year"><SelectValue /></SelectTrigger>
               <SelectContent>{years.map((year) => <SelectItem key={year} value={String(year)}>{year}</SelectItem>)}</SelectContent>
             </Select>
+            {canWrite && mcx && <Button size="sm" variant="outline" onClick={() => setTradeOpen(true)}><Upload /> Upload expiry trade file</Button>}
+            {canWrite && mcx && <Button size="sm" variant="outline" onClick={() => setRuOpen(true)}><Upload /> Upload broker R&amp;U</Button>}
             {canWrite && mcx && <Button size="sm" variant="outline" onClick={() => setBhavOpen(true)}><Upload /> Upload MCX bhavcopy</Button>}
             {canWrite && <Button size="sm" onClick={() => setUploadOpen(true)}><Upload /> {mcx ? "Upload MCX net position" : "Upload net position"}</Button>}
           </div>
@@ -171,6 +175,8 @@ export default function NetPositionPage() {
       <UploadResultModal result={uploadResult} onClose={() => setUploadResult(null)} />
       <McxUploadResultModal result={mcxResult} onClose={() => setMcxResult(null)} />
       <McxBhavcopyModal open={bhavOpen && mcx} onClose={() => setBhavOpen(false)} onImported={() => setDaysKey((v) => v + 1)} />
+      <McxTradeFileModal open={tradeOpen && mcx} onClose={() => setTradeOpen(false)} onImported={() => setDaysKey((v) => v + 1)} />
+      <McxRuModal open={ruOpen && mcx} onClose={() => setRuOpen(false)} onImported={() => setDaysKey((v) => v + 1)} />
     </>
   );
 }
