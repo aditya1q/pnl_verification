@@ -432,7 +432,10 @@ def parse_net_position(content, filename=None, as_of_hint=None):
         if abs(values["sell_value"] - values["buy_value"] - values["net_value"]) > tolerance:
             raise McxError(f"line {number}: Sale Value - Buy Value does not equal Net Value")
         expected = values["net_value"] + values["net_qty"] * values["close_rate"] * lot
-        if abs(expected - values["mtm"]) > max(tolerance, abs(values["net_qty"]) * lot * Decimal("0.005")):
+        # A cumulative report (e.g. the C/F date's net position since inception) gives options an MTM of
+        # the Net Value alone (premium paid / received); the single-day report includes Net Qty x ClosRate.
+        premium_only = option_type != "FX" and abs(values["mtm"] - values["net_value"]) <= tolerance
+        if not premium_only and abs(expected - values["mtm"]) > max(tolerance, abs(values["net_qty"]) * lot * Decimal("0.005")):
             raise McxError(f"line {number}: MTM of {underlying} does not match lot size {lot}; "
                            "the lot size may have changed.")
         if values["net_qty"] and values["close_rate"] <= 0:

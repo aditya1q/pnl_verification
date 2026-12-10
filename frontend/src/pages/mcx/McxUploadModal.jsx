@@ -69,6 +69,77 @@ export function McxUploadModal({ open, onClose, onImported }) {
   );
 }
 
+// Upload dialog for MCX bhavcopies (one or many days): each day's Close of every contract, so open
+// contracts not traded that day are valued at that day's price. Calls onImported() after any import.
+export function McxBhavcopyModal({ open, onClose, onImported }) {
+  const [files, setFiles] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [done, setDone] = useState([]);
+
+  useEffect(() => { if (open) { setFiles([]); setError(""); setBusy(false); setDone([]); } }, [open]);
+
+  async function handleSubmit(event) {
+    event.preventDefault();
+    if (!files.length) { setError("Choose the MCX bhavcopy file(s)."); return; }
+    setBusy(true); setError("");
+    const imported = [];
+    try {
+      for (const file of files) {
+        try {
+          imported.push({ name: file.name, ...(await uploadFile("/api/mcx/bhavcopy", file)) });
+        } catch (err) {
+          imported.push({ name: file.name, error: err.message || "Unable to import the file." });
+        }
+      }
+    } finally {
+      setDone(imported); setFiles([]); setBusy(false);
+      if (imported.some((r) => !r.error)) onImported();
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => { if (!next && !busy) onClose(); }}>
+      <DialogContent className="sm:max-w-md" showCloseButton={!busy}>
+        <form onSubmit={handleSubmit} className="grid gap-4">
+          <DialogHeader>
+            <DialogTitle>Upload MCX bhavcopy</DialogTitle>
+            <DialogDescription>MCX bhavcopy for one or more days (e.g. Bhavcopy_MCX_CO_0_0_0_20261102_F_0000.csv). Its closing price values open contracts that were not traded that day. The date is read from the file.</DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-2">
+            <Label htmlFor="mcx-bhav-file">Bhavcopy files</Label>
+            <label htmlFor="mcx-bhav-file"
+              className={cn("flex cursor-pointer items-center gap-3 rounded-lg border border-dashed p-4 transition-colors hover:bg-accent",
+                files.length ? "border-primary/40 bg-accent" : "bg-muted/40")}>
+              <input id="mcx-bhav-file" type="file" multiple accept=".csv,.txt,.xls,.xlsx" className="sr-only"
+                onChange={(event) => setFiles(Array.from(event.target.files || []))} />
+              <span className="grid size-9 shrink-0 place-items-center rounded-md bg-primary/10 text-primary"><FileUp className="size-5" /></span>
+              <span className="flex min-w-0 flex-col">
+                <span className="truncate text-sm font-medium">{files.length ? (files.length === 1 ? files[0].name : `${files.length} files`) : "Choose MCX bhavcopy"}</span>
+                <span className="text-xs text-muted-foreground">CSV; several days at once is fine. Re-uploading a day replaces it.</span>
+              </span>
+            </label>
+          </div>
+          {done.length > 0 && (
+            <div className="max-h-48 divide-y overflow-auto rounded-lg border">
+              {done.map((r) => (
+                <Detail key={r.name} label={r.error ? r.name : formatDate(r.date)} warn={Boolean(r.error)}>
+                  {r.error || `${quantity(r.closes)} closing prices${r.settlements ? ` · ${quantity(r.settlements)} expiring` : ""}`}
+                </Detail>
+              ))}
+            </div>
+          )}
+          <ErrorMessage>{error}</ErrorMessage>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={onClose} disabled={busy}>{done.length ? "Close" : "Cancel"}</Button>
+            <Button type="submit" disabled={busy || !files.length}>{busy ? <><Spinner /> Importing…</> : "Import"}</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function Detail({ label, children, warn = false, tone = "" }) {
   return (
     <div className="flex justify-between gap-4 px-3 py-2 text-sm">
