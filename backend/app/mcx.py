@@ -27,7 +27,7 @@ from decimal import Decimal, InvalidOperation
 
 from pymongo import ASCENDING
 
-from .backoffice import Backoffice, normalize_strike
+from .backoffice import Backoffice, ReportFilters, normalize_strike
 from .carry_forward import MONTHS, CarryForwardError, CarryForwardStore, _strike, _symbol
 
 EXCHANGE = "MCX"
@@ -357,6 +357,14 @@ def _np_number(text, line, column):
         raise McxError(f"line {line}: unreadable {column} {text!r}") from exc
 
 
+def is_net_position(content, filename=None):
+    """True for an MCX Clientwise Net Position (fixed-width text), False for anything else."""
+    try:
+        return bool(re.search(r"Exch\s+Symbol\s+OPTYPE", "\n".join(_np_lines(content, filename)[:60])))
+    except Exception:  # not readable as text / sheet: the R&U parser reports the problem
+        return False
+
+
 def parse_net_position(content, filename=None, as_of_hint=None):
     """Parse and verify one day's MCX Clientwise Net Position report."""
     lines = _np_lines(content, filename)
@@ -557,6 +565,8 @@ class McxCarryForwardStore(CarryForwardStore):
         self.collection = db["mcx_carry_forward"]
 
     def import_report(self, content, source_file=None, as_of=None):
+        if is_net_position(content, source_file):  # the C/F date's Clientwise Net Position (as for NSE / BSE)
+            return self._import_net_position(content, source_file, as_of)
         report = parse_report(content, source_file, as_of)
         positions = to_positions(report, source_file)
         for doc in positions:  # "04 DEC 2026" -> sortable "2026-12-04"
@@ -572,6 +582,54 @@ class McxCarryForwardStore(CarryForwardStore):
             "open_positions": len(positions),
             "futures": futures,
             "options": len(positions) - futures,
+            "by_exchange": {EXCHANGE: len(positions)},
+            "totals_verified": {k: float(v) for k, v in report["totals"].items()},
+        }
+
+    def _import_net_position(self, content, source_file, as_of):
+        """C/F = the C/F date's MCX Clientwise Net Position: each non-zero Net Qty (lots) is an open
+        position at that day's ClosRate, as the NSE / BSE C/F. Contracts expiring on the C/F date
+        itself are settled that day and are not carried."""
+        report = parse_net_position(content, source_file, as_of)
+        day = report["as_of"]
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        positions, expired = [], 0
+        for row in report["rows"]:
+            if not row["net_qty"]:
+                continue
+            if _expiry_iso(row["expiry"]) <= day:
+                expired += 1
+                continue
+            lot = row["lot_size"]
+            symbol = _symbol(row["underlying"], row["expiry"], row["instrument_name"])
+            dd, mon, yyyy = row["expiry"].split()
+            doc = {
+                "exchange": EXCHANGE, "symbol": symbol,
+                "security": f"{row['instrument_name']}{row['underlying']}{dd}{mon}{yyyy}",
+                "expiry": row["expiry"], "expiry_sort": _expiry_iso(row["expiry"]),
+                "strike": row["strike"], "option_type": row["option_type"],
+                "instrument_name": row["instrument_name"], "underlying": row["underlying"],
+                "as_of": day, "qty": int(row["net_qty"]), "multiplier": float(lot),
+                "price": float(row["close_rate"]),
+                "value": float(abs(row["net_qty"]) * row["close_rate"] * lot),
+                "avg_cost": float(row["avg_rate"]), "close_rate": float(row["close_rate"]),
+                "strike_price": float(row["strike_price"]),
+                "buy_qty": _float(row["buy_qty"]), "buy_value": float(row["buy_value"]),
+                "sell_qty": _float(row["sell_qty"]), "sell_value": float(row["sell_value"]),
+                "net_value": float(row["net_value"]), "mtm": float(row["mtm"]),
+                "client": report["client"], "source_file": source_file, "source_line": row["line"],
+                "imported_at": now,
+            }
+            doc["_id"] = "|".join([EXCHANGE, symbol, doc["expiry"], str(doc["strike"]), doc["option_type"]])
+            positions.append(doc)
+        if not positions:
+            raise McxError(f"no open MCX position (non-zero Net Qty) in the {day} net position.")
+        self.replace(positions, {EXCHANGE})
+        futures = sum(1 for p in positions if p["option_type"] == "FX")
+        return {
+            "as_of": day, "date_from": day, "client": report["client"], "rows": len(report["rows"]),
+            "open_positions": len(positions), "futures": futures, "options": len(positions) - futures,
+            "expired_on_cf_date": expired, "format": "Clientwise Net Position",
             "by_exchange": {EXCHANGE: len(positions)},
             "totals_verified": {k: float(v) for k, v in report["totals"].items()},
         }
@@ -625,15 +683,20 @@ def _expiry_iso(expiry):
     return f"{year}-{MONTHS.index(month) + 1:02d}-{day}"
 
 
+# Old MCX layout (Symbol, Expiry Date, ..., Close) and the UDiFF one (Bhavcopy_MCX_CO_0_0_0_YYYYMMDD_F_0000.csv:
+# TckrSymb, XpryDt, StrkPric, OptnTp, ClsPric, ...). ClsPric is the broker's Close Rate (checked on all 366
+# contracts of the 02-11-2026 R&U report); SttlmPric differs for illiquid options.
 BHAV_ALIASES = {
-    "symbol": ("symbol", "commodity", "underlying"),
-    "expiry": ("expiry date", "expiry", "expirydate"),
-    "option_type": ("option type", "optiontype", "opt type"),
-    "strike": ("strike price", "strikeprice", "strike"),
-    "close": ("close", "close price", "closing price", "settlement price", "settle price"),
-    "instrument": ("instrument name", "instrumentname", "instrument"),
-    "date": ("date", "trade date", "tradedate"),
+    "symbol": ("symbol", "commodity", "underlying", "tckrsymb"),
+    "expiry": ("expiry date", "expiry", "expirydate", "xprydt"),
+    "option_type": ("option type", "optiontype", "opt type", "optntp"),
+    "strike": ("strike price", "strikeprice", "strike", "strkpric"),
+    "close": ("close", "close price", "closing price", "clspric", "settlement price", "settle price"),
+    "instrument": ("instrument name", "instrumentname", "instrument", "fininstrmtp"),
+    "date": ("date", "trade date", "tradedate", "traddt"),
 }
+# UDiFF FinInstrmTp -> instrument name (only the FUT/OPT prefix matters for the symbol).
+UDIFF_INSTRUMENTS = {"COF": "FUTCOM", "IDF": "FUTIDX", "FUO": "OPTFUT", "IDO": "OPTIDX"}
 BHAV_DATE_FORMATS = ("%d%b%Y", "%d-%b-%Y", "%d %b %Y", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d", "%d-%b-%y", "%d%b%y")
 
 
@@ -649,12 +712,14 @@ def _bhav_date(text):
 
 
 def parse_mcx_bhavcopy(content, filename=None):
-    """MCX bhavcopy CSV (mcxindia.com > Market Data > Bhavcopy) -> settlement rows of contracts expiring that day."""
+    """MCX bhavcopy CSV (mcxindia.com > Market Data > Bhavcopy) -> the day's Close of every contract
+    ("closes") and the settlement rows of contracts expiring that day ("rows")."""
     lines = _cells(content, filename)
     header_at = None
     for index, cells in enumerate(lines):
         names = {c.strip().lower() for c in cells}
-        if "symbol" in names and any("expiry" in n for n in names) and any("close" in n for n in names):
+        if (("symbol" in names and any("expiry" in n for n in names) and any("close" in n for n in names))
+                or {"tckrsymb", "xprydt", "clspric"} <= names):
             header_at = index
             break
     if header_at is None:
@@ -681,7 +746,8 @@ def parse_mcx_bhavcopy(content, filename=None):
             day = _bhav_date(get(cells, "date"))
         option = get(cells, "option_type").upper()
         option = option if option in ("CE", "PE") else "FX"
-        instrument = get(cells, "instrument").upper() or ("OPTFUT" if option != "FX" else "FUTCOM")
+        instrument = get(cells, "instrument").upper()
+        instrument = UDIFF_INSTRUMENTS.get(instrument, instrument) or ("OPTFUT" if option != "FX" else "FUTCOM")
         try:
             close = float(get(cells, "close").replace(",", "") or 0)
             strike = _strike(get(cells, "strike").replace(",", "") if option != "FX" else "")
@@ -701,7 +767,12 @@ def parse_mcx_bhavcopy(content, filename=None):
             if not found:
                 raise McxError("bhavcopy date not found (no Date column and no date in the file name).")
             day = "-".join(found.groups())
-    return {"date": day, "rows": [r for r in rows if r["expiry_iso"] == day], "contracts": len(rows)}
+    live = [r for r in rows if r["expiry_iso"] >= day and r["close"] > 0]
+    return {"date": day, "rows": [r for r in live if r["expiry_iso"] == day], "closes": live, "contracts": len(rows)}
+
+
+RU_COLLECTION = "mcx_ru_closes"
+BHAV_CLOSE_COLLECTION = "mcx_bhav_closes"
 
 
 class McxSettlementStore:
@@ -710,9 +781,11 @@ class McxSettlementStore:
     def __init__(self, db):
         self.settlements = db["mcx_settlements"]
         self.files = db["mcx_bhavcopy_files"]
+        self.closes = db[BHAV_CLOSE_COLLECTION]
 
     def ensure_indexes(self):
         self.settlements.create_index([("date", ASCENDING), ("source", ASCENDING)], name="ix_mcx_settle_date")
+        self.closes.create_index([("date", ASCENDING)], name="ix_mcx_bhav_close_date")
 
     def import_bhavcopy(self, content, filename=None):
         parsed = parse_mcx_bhavcopy(content, filename)
@@ -730,8 +803,22 @@ class McxSettlementStore:
         self.settlements.delete_many({"source": "BHAVCOPY", "date": day})
         if docs:
             self.settlements.insert_many(docs)
-        summary = {"date": day, "contracts": parsed["contracts"], "settlements": len(docs), "source_file": filename,
-                   "imported_at": now}
+        # The day's Close of every contract: the closing price of the open positions that day.
+        close_docs = []
+        for row in parsed["closes"]:
+            iso = row["expiry_iso"]
+            expiry = f"{iso[8:10]} {MONTHS[int(iso[5:7]) - 1]} {iso[:4]}"
+            symbol = _symbol(row["underlying"], expiry, row["instrument_name"])
+            close_docs.append({"_id": "|".join([day, symbol, expiry, str(row["strike"]), row["option_type"]]),
+                               "date": day, "exchange": EXCHANGE, "symbol": symbol, "expiry": expiry,
+                               "strike": row["strike"], "option_type": row["option_type"],
+                               "instrument_name": row["instrument_name"], "underlying": row["underlying"],
+                               "close": row["close"], "source_file": filename, "imported_at": now})
+        self.closes.delete_many({"date": day})
+        if close_docs:
+            self.closes.insert_many(close_docs)
+        summary = {"date": day, "contracts": parsed["contracts"], "closes": len(close_docs), "settlements": len(docs),
+                   "source_file": filename, "imported_at": now}
         self.files.replace_one({"_id": day}, {"_id": day, **summary}, upsert=True)
         return summary
 
@@ -753,6 +840,73 @@ class McxSettlementStore:
         return list(self.files.find({}, {"_id": 0}).sort("date", -1))
 
 
+
+
+class McxRuCloseStore:
+    """Daily MCX Realised & Unrealised reports (e.g. MCX_MOP117_02-11-2026.csv), one per trading day,
+    uploaded with that day's net position. Used for the Close Rate of every open contract (the net
+    position lists only the contracts traded that day) and to check the open quantities."""
+
+    def __init__(self, db, carry_forward):
+        self.collection = db[RU_COLLECTION]
+        self.carry_forward = carry_forward
+
+    def ensure_indexes(self):
+        self.collection.create_index([("date", ASCENDING)], name="ix_mcx_ru_date")
+
+    def import_report(self, content, source_file=None, as_of=None):
+        report = parse_report(content, source_file, as_of)
+        day = report["as_of"]
+        cf_date = self.carry_forward.cutoffs().get(EXCHANGE)
+        if not cf_date:
+            raise McxError("import the MCX Carry Forward first.")
+        if day <= cf_date:
+            raise McxError(f"{day} is on or before the MCX C/F date {cf_date}; upload R&U reports after it.")
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        docs = []
+        for row in report["rows"]:
+            if row["close_rate"] <= 0:
+                continue
+            symbol = _symbol(row["underlying"], row["expiry"], row["instrument_name"])
+            docs.append({
+                "_id": "|".join([day, symbol, row["expiry"], str(row["strike"]), row["option_type"]]),
+                "date": day, "exchange": EXCHANGE, "symbol": symbol, "security": row["security"],
+                "expiry": row["expiry"], "strike": row["strike"], "option_type": row["option_type"],
+                "instrument_name": row["instrument_name"], "underlying": row["underlying"],
+                "close_rate": float(row["close_rate"]), "qty": _float(row["qty"]),
+                "multiplier": float(MULTIPLIERS[row["underlying"]]),
+                "client": report.get("client"), "source_file": source_file, "imported_at": now,
+            })
+        if not docs:
+            raise McxError("no contract with a Close Rate in the report.")
+        self.collection.delete_many({"date": day})
+        self.collection.insert_many(docs)
+        return {"date": day, "date_from": report["date_from"], "client": report.get("client"),
+                "contracts": len(docs), "open_positions": sum(1 for d in docs if d["qty"])}
+
+    def days(self):
+        return [{"date": r["_id"], "contracts": r["n"], "source_file": r["file"]} for r in self.collection.aggregate([
+            {"$group": {"_id": "$date", "n": {"$sum": 1}, "file": {"$first": "$source_file"}}},
+            {"$sort": {"_id": -1}}])]
+
+    def check_positions(self, backoffice, day):
+        """The engine's open quantities at the day's end vs the broker's Unrealised Qty (price units)."""
+        key = lambda d: (d["underlying"], d["expiry"], float(d["strike"] or 0), d["option_type"])
+        broker = {key(d): d["qty"] * d["multiplier"] for d in self.collection.find({"date": day}) if d["qty"]}
+        filters = ReportFilters(exchange=EXCHANGE)
+        rows = backoffice.position_rows(filters, day, "unrealized_pnl", "asc", 100000, 0)["rows"]
+        engine = {}
+        for row in rows:
+            k = key(row)
+            engine[k] = engine.get(k, 0) + row["open_qty"] * (1 if row["side"] == "LONG" else -1)
+        diffs = []
+        for k in sorted(set(broker) | set(engine)):
+            if abs(broker.get(k, 0) - engine.get(k, 0)) > 1e-6:
+                diffs.append({"contract": " ".join(str(p) for p in k), "broker": broker.get(k, 0),
+                              "app": engine.get(k, 0)})
+        return {"checked": len(set(broker) | set(engine)), "mismatches": len(diffs), "examples": diffs[:5]}
+
+
 def rebuild_engine_inputs(db, cf_store, settlements):
     """Rebuild ``mcx_trades`` (each day's Buy / Sell per contract, in price units), ``mcx_market_prices``
     (the day's ClosRate, source BROKER_CLOSE) and the broker-close settlement prices from the daily
@@ -765,6 +919,11 @@ def rebuild_engine_inputs(db, cf_store, settlements):
         settlements.replace_broker_closes([])
         return {}
     trade_docs, price_docs, closes = [], [], {}
+    # The day's MCX bhavcopy Close is the closing price of every contract that day; the net position's
+    # ClosRate and the R&U Close Rate are used only for days or contracts without a bhavcopy.
+    bhav = {}
+    for doc in db[BHAV_CLOSE_COLLECTION].find({"date": {"$gt": cf_date}}):
+        bhav[(doc["date"], doc["symbol"], doc["expiry"], normalize_strike(doc["strike"]), doc["option_type"])] = doc
     for doc in db["mcx_net_positions"].find({"trade_date": {"$gt": cf_date}}).sort("trade_date", ASCENDING):
         lot = doc.get("lot_size") or LOT_SIZES.get(doc["underlying"]) or 1
         identity = {f: doc.get(f) for f in IDENTITY}
@@ -775,15 +934,17 @@ def rebuild_engine_inputs(db, cf_store, settlements):
                                "sell_qty": _units(doc.get("sell_qty") or 0, lot), "sell_value": doc.get("sell_value") or 0,
                                "report_buy_qty": doc.get("buy_qty"), "report_sell_qty": doc.get("sell_qty")})
         if (doc.get("close_rate") or 0) > 0:
+            key = (doc["symbol"], doc["expiry"], normalize_strike(doc["strike"]), doc["option_type"])
+            if (day, *key) in bhav:
+                continue
             price_docs.append({**identity, "exchange": EXCHANGE, "date": day, "ltp": float(doc["close_rate"]),
                                "source": "BROKER_CLOSE", "source_file": doc.get("source_file")})
-            key = (doc["symbol"], doc["expiry"], str(doc["strike"]), doc["option_type"])
             if day <= _expiry_iso(doc["expiry"]):
                 closes[key] = (identity, day, float(doc["close_rate"]), doc.get("source_file"))
     # Without an MCX bhavcopy a contract settles at the broker's last ClosRate up to its expiry day
     # (the expiry day's own close when it traded that day), once a report on or after expiry is loaded.
     for doc in cf_store.collection.find():
-        key = (doc["symbol"], doc["expiry"], str(doc["strike"]), doc["option_type"])
+        key = (doc["symbol"], doc["expiry"], normalize_strike(doc["strike"]), doc["option_type"])
         closes.setdefault(key, ({f: doc.get(f) for f in IDENTITY}, doc["as_of"], float(doc["price"]),
                                 doc.get("source_file")))
     days = db["mcx_net_positions"].distinct("trade_date")
@@ -795,6 +956,27 @@ def rebuild_engine_inputs(db, cf_store, settlements):
             settle_docs.append({"_id": "|".join(["BROKER_CLOSE", *key]), **identity, "exchange": EXCHANGE,
                                 "date": expiry, "price": price, "price_date": day, "source": "BROKER_CLOSE",
                                 "source_file": source_file})
+    # The day's MCX R&U report gives the Close Rate of every open contract, also those not traded that
+    # day (absent from the day's net position); the net position's own ClosRate wins where both exist.
+    have = {(p["date"], p["symbol"], p["expiry"], normalize_strike(p["strike"]), p["option_type"]) for p in price_docs}
+    have |= set(bhav)
+    for doc in db[RU_COLLECTION].find({"date": {"$gt": cf_date}}).sort("date", ASCENDING):
+        day = doc["date"]
+        key = (doc["symbol"], doc["expiry"], normalize_strike(doc["strike"]), doc["option_type"])
+        if (day, *key) in have:
+            continue
+        identity = {f: doc.get(f) for f in IDENTITY}
+        price_docs.append({**identity, "exchange": EXCHANGE, "date": day, "ltp": doc["close_rate"],
+                           "source": "BROKER_CLOSE", "source_file": doc.get("source_file")})
+        if day <= _expiry_iso(doc["expiry"]) and (key not in closes or closes[key][1] < day):
+            closes[key] = (identity, day, doc["close_rate"], doc.get("source_file"))
+    for (day, *key), doc in sorted(bhav.items()):
+        identity = {f: doc.get(f) for f in IDENTITY}
+        price_docs.append({**identity, "exchange": EXCHANGE, "date": day, "ltp": float(doc["close"]),
+                           "source": "BHAVCOPY", "source_file": doc.get("source_file")})
+        key = tuple(key)
+        if day <= _expiry_iso(doc["expiry"]) and (key not in closes or closes[key][1] <= day):
+            closes[key] = (identity, day, float(doc["close"]), doc.get("source_file"))
     if trade_docs:
         trades.insert_many(trade_docs)
     if price_docs:

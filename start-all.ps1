@@ -27,11 +27,19 @@ if (Test-Port 8000) { "Backend  8000  already running" } else {
 }
 
 # 3. Frontend on 5173 (proxies /api to the backend on 8000)
+# Serves the production build (much lighter in the browser than the "npm run dev" server,
+# which is only for editing the code). Rebuilt on every start, so code changes are picked up.
 if (Test-Port 5173) { "Frontend 5173  already running" } else {
     $env:API_URL = "http://127.0.0.1:8000"
+    Push-Location "$root\frontend"
+    try {
+        "Frontend: building..."
+        cmd /c "npm run build > `"$logs\frontend-build.log`" 2>&1"
+        if ($LASTEXITCODE -ne 0) { throw "Frontend build failed - see $logs\frontend-build.log" }
+    } finally { Pop-Location }
     Start-Process "cmd.exe" -WorkingDirectory "$root\frontend" -WindowStyle Hidden `
-        -ArgumentList "/c npm run dev -- --port 5173 > `"$logs\frontend.log`" 2>&1"
-    "Frontend 5173  started"
+        -ArgumentList "/c npm run serve -- --port 5173 > `"$logs\frontend.log`" 2>&1"
+    "Frontend 5173  started (production build)"
 }
 
 Start-Sleep 6

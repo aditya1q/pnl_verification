@@ -58,31 +58,44 @@ export function TableSkeleton({ header, rows = 8, columns }) {
   );
 }
 
+// Cell classes repeat across every row; cache them so a 100-row table does not re-merge
+// the same Tailwind classes ~1500 times per render.
+const classCache = new Map();
+function cached(key, build) {
+  let value = classCache.get(key);
+  if (value === undefined) {
+    value = build();
+    if (classCache.size > 500) classCache.clear();
+    classCache.set(key, value);
+  }
+  return value;
+}
+
 // Class for a header cell: muted, small caps (the whole header row is sticky). `num` right-aligns numbers.
 export function headClass(num = false) {
-  return cn(
+  return cached(`h|${num}`, () => cn(
     "h-9 bg-muted px-3 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground shadow-[inset_0_-1px_0_var(--border)]",
     num && "text-right",
-  );
+  ));
 }
 
 // Class for a body cell. `num` right-aligns with tabular figures; `tone` is a pnlClass() result.
 export function cellClass({ num = false, strong = false, muted = false, tone = "" } = {}) {
-  return cn(
+  return cached(`c|${num}|${strong}|${muted}|${tone}`, () => cn(
     "px-3 py-2",
     num && "text-right tabular-nums",
     strong && "font-semibold",
     muted && "text-muted-foreground",
     tone,
-  );
+  ));
 }
 
 // Class for a totals-row cell (the whole totals row is pinned to the bottom of the scroll area).
 export function totalClass({ num = false, tone = "", muted = false } = {}) {
-  return cn(
+  return cached(`t|${num}|${tone}|${muted}`, () => cn(
     "bg-muted px-3 py-2.5 font-semibold shadow-[inset_0_1px_0_var(--border)]",
     num && "text-right tabular-nums",
     muted && "font-normal text-muted-foreground",
     tone,
-  );
+  ));
 }

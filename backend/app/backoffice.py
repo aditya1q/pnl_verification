@@ -102,6 +102,15 @@ class ReportFilters:
         return (not self.date_from or day >= self.date_from) and (not self.date_to or day <= self.date_to)
 
 
+# Only what pricing needs: skips decoding _id, file names and timestamps of every stored price.
+PRICE_FIELDS = {"_id": 0, "exchange": 1, "symbol": 1, "expiry": 1, "strike": 1, "option_type": 1,
+                "date": 1, "ltp": 1, "source": 1}
+
+
+def _first(item):
+    return item[0]
+
+
 def normalize_strike(value) -> str:
     if value is None or value == "":
         return ""
@@ -359,7 +368,7 @@ class Backoffice:
 
         stored = defaultdict(list)  # contract -> [(date, ltp, source)] ascending
         for doc in self.market_prices.find({"symbol": {"$in": sorted({c[1] for c in contracts})},
-                                            "date": {"$lte": max_date}}):
+                                            "date": {"$lte": max_date}}, PRICE_FIELDS):
             key = contract_key(doc)
             if key in contracts:
                 stored[key].append((doc["date"], doc["ltp"], doc.get("source") or "MANUAL"))
@@ -374,7 +383,7 @@ class Backoffice:
         def latest(series):
             if not series:
                 return None
-            index = bisect.bisect_right([item[0] for item in series], day) - 1
+            index = bisect.bisect_right(series, day, key=_first) - 1
             return series[index] if index >= 0 else None
 
         fallback = latest(base.get(key))

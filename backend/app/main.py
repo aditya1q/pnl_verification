@@ -249,6 +249,35 @@ async def mcx_net_position_import(file: UploadFile = File(...), as_of: date | No
     return _with_store(action, "MCX net position import failed")
 
 
+@app.get("/api/mcx/ru-closes")
+def mcx_ru_close_days():
+    return _with_store(lambda store: store.mcx_ru.days(), "Unable to read the MCX R&U days")
+
+
+@app.post("/api/mcx/ru-closes")
+async def mcx_ru_close_import(file: UploadFile = File(...), as_of: date | None = Query(None)):
+    """Import one day's MCX Realised & Unrealised report: Close Rates of all open contracts that day,
+    and a check of the app's open quantities against the broker's."""
+    if not file.filename or not file.filename.lower().endswith((".xls", ".xlsx", ".txt", ".csv", ".tsv")):
+        raise HTTPException(status_code=400, detail="Upload the day's MCX Realised & Unrealised report (.xls or .csv).")
+    try:
+        content = await file.read()
+    finally:
+        await file.close()
+
+    def action(store):
+        store.indexes()
+        try:
+            result = store.mcx_ru.import_report(content, file.filename, as_of.isoformat() if as_of else None)
+            store.rebuild_mcx()
+            result["check"] = store.mcx_ru.check_positions(store.mcx_backoffice, result["date"])
+            return make_json_safe(result)
+        except CarryForwardError as exc:
+            raise HTTPException(status_code=422, detail=f"MCX R&U report not imported: {exc}") from exc
+
+    return _with_store(action, "MCX R&U import failed")
+
+
 # MCX P&L by the NSE / BSE engine (broker method, day-lots FIFO, expiry settlement).
 def mcx_filters(
     date_from: date | None = Query(None),
@@ -310,7 +339,8 @@ def mcx_bhavcopy_status():
 
 @app.post("/api/mcx/bhavcopy")
 async def mcx_bhavcopy_upload(file: UploadFile = File(...)):
-    """Upload the MCX bhavcopy (.csv from mcxindia.com) of an expiry day: settlement prices for the engine."""
+    """Upload the MCX bhavcopy (.csv from mcxindia.com) of a day: the Close of every contract that day
+    (closing prices of the open positions) and the settlement prices of contracts expiring that day."""
     try:
         content = await file.read()
     finally:
@@ -319,7 +349,9 @@ async def mcx_bhavcopy_upload(file: UploadFile = File(...)):
     def action(store):
         store.indexes()
         try:
-            return make_json_safe(store.mcx_settlements.import_bhavcopy(content, file.filename))
+            result = store.mcx_settlements.import_bhavcopy(content, file.filename)
+            store.rebuild_mcx()
+            return make_json_safe(result)
         except CarryForwardError as exc:
             raise HTTPException(status_code=422, detail=f"MCX bhavcopy not imported: {exc}") from exc
 

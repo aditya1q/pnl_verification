@@ -100,6 +100,23 @@ class ParseTests(unittest.TestCase):
             parse_report(b"<html><table><tr><td>x</td></tr></table></html>", "report.xls")
 
     @unittest.skipUnless(XLS.exists(), "broker MCX .xls sample not present")
+    def test_udiff_bhavcopy_uses_close_price(self):
+        from app.mcx import parse_mcx_bhavcopy
+        head = ("TradDt,BizDt,Sgmt,Src,FinInstrmTp,FinInstrmId,ISIN,TckrSymb,SctySrs,XpryDt,FininstrmActlXpryDt,"
+                "StrkPric,OptnTp,FinInstrmNm,OpnPric,HghPric,LwPric,ClsPric,LastPric,PrvsClsgPric,UndrlygPric,"
+                "SttlmPric,OpnIntrst,ChngInOpnIntrst,TtlTradgVol,TtlTrfVal,TtlNbOfTxsExctd,SsnId,NewBrdLotQty,"
+                "Rmks,Rsvd1,Rsvd2,Rsvd3,Rsvd4\n")
+        body = ("2026-11-02,2026-11-02,CO,MCX,FUO,1,,GOLDM,,2026-11-27,2026-11-27,126500.00,PE,,0,0,0,65.00,,"
+                "60,0,42.50,0,,0,0.00,0,1,1,,,,,\n"
+                "2026-11-02,2026-11-02,CO,MCX,COF,2,,GOLD,,2026-12-04,2026-12-04,0.00,,,1,1,1,139100.00,,"
+                "1,0,139100.00,0,,0,0.00,0,1,1,,,,,\n")
+        parsed = parse_mcx_bhavcopy((head + body).encode(), "Bhavcopy_MCX_CO_0_0_0_20261102_F_0000.csv")
+        self.assertEqual(parsed["date"], "2026-11-02")
+        option, future = parsed["closes"]
+        self.assertEqual((option["underlying"], option["instrument_name"], option["option_type"], option["close"]),
+                         ("GOLDM", "OPTFUT", "PE", 65.0))
+        self.assertEqual((future["instrument_name"], future["option_type"], future["close"]), ("FUTCOM", "FX", 139100.0))
+
     def test_real_report(self):
         parsed = parse_report(XLS.read_bytes(), XLS.name)
         positions = to_positions(parsed)
@@ -247,3 +264,36 @@ class EngineTests(StoreTests):
         day = engine.daily(ReportFilters(exchange="MCX", date_from="2026-11-17"))["rows"][0]
         self.assertAlmostEqual(day["realized_pnl"], 11000 * (148.5 - 155.4) + 100 * (148.5 - 160) + 10, places=2)
         self.assertEqual(engine.summary(ReportFilters(exchange="MCX"))["cost_basis"], "CF_CLOSE")
+
+    def test_daily_ru_gives_close_of_untraded_contracts_and_checks_qty(self):
+        from app.backoffice import ReportFilters
+        self.store.mcx.import_report(report([GOLD, OPTION]), "MCX_MOP117_30-10-2026.txt")
+        # 02-11: only the PE trades; GOLD (C/F short 3 lots) is not in the day's net position.
+        self.store.mcx_daily.import_report(net_position("02-11-2026", [PE_ROUND_TRIP]), "x.txt")
+        self.store.rebuild_mcx()
+        engine = self.store.mcx_backoffice
+        day = lambda: engine.daily(ReportFilters(exchange="MCX"))["rows"][0]
+        self.assertAlmostEqual(day()["mtm_pnl"], 11100 * (160 - 155.4), places=2)  # GOLD stale at 138485
+        # The 02-11 R&U report closes GOLD at 139000.
+        gold = ("FUTCOMGOLD04DEC2026", "FF", 0, 0, 0, 0, -3, 0, 41834475, 139000, -41700000)
+        pe = ("OPTFUTCRUDEOIL17NOV2026", "PE", 9000, 100, 16000, 16000, 11100, 1847276.29, 0, 160, 1776000)
+        ru = report([gold, pe]).replace(b"30-10-2026-30-10-2026", b"01-11-2026-02-11-2026")
+        with self.assertRaisesRegex(McxError, "on or before the MCX C/F date"):
+            self.store.mcx_ru.import_report(report([gold]), "MCX_MOP117_30-10-2026.csv")
+        result = self.store.mcx_ru.import_report(ru, "MCX_MOP117_02-11-2026.csv")
+        self.assertEqual((result["date"], result["contracts"], result["open_positions"]), ("2026-11-02", 2, 2))
+        self.store.rebuild_mcx()
+        self.assertAlmostEqual(day()["mtm_pnl"], -300 * (139000 - 138485) + 11100 * (160 - 155.4), places=2)
+        check = self.store.mcx_ru.check_positions(engine, "2026-11-02")
+        self.assertEqual((check["checked"], check["mismatches"]), (2, 0))
+        self.assertEqual([d["date"] for d in self.store.mcx_ru.days()], ["2026-11-02"])
+
+        # The day's MCX bhavcopy Close wins over the R&U Close Rate and the net position's ClosRate.
+        csv = (b"Date,Instrument Name,Symbol,Expiry Date,Option Type,Strike Price,Open,High,Low,Close\n"
+               b"02-Nov-2026,FUTCOM,GOLD,04DEC2026,,0,0,0,0,139100\n"
+               b"02-Nov-2026,OPTFUT,CRUDEOIL,17NOV2026,PE,9000,0,0,0,161\n"
+               b"02-Nov-2026,FUTCOM,CRUDEOIL,18DEC2026,,0,0,0,0,9800\n")
+        result = self.store.mcx_settlements.import_bhavcopy(csv, "mcx.csv")
+        self.assertEqual((result["date"], result["closes"], result["settlements"]), ("2026-11-02", 3, 0))
+        self.store.rebuild_mcx()
+        self.assertAlmostEqual(day()["mtm_pnl"], -300 * (139100 - 138485) + 11100 * (161 - 155.4), places=2)
