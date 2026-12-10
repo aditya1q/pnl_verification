@@ -1,8 +1,8 @@
 from pymongo import MongoClient
 
 from .backoffice import Backoffice
-from .mcx import (McxBackoffice, McxCarryForwardStore, McxDailyStore, McxRuCloseStore, McxSettlementStore,
-                  rebuild_engine_inputs)
+from .mcx import (McxBackoffice, McxCarryForwardStore, McxCfCostStore, McxDailyStore, McxRuCloseStore,
+                  McxSettlementStore, rebuild_engine_inputs)
 from .config import MONGODB_DATABASE, MONGODB_URI
 
 
@@ -17,7 +17,8 @@ class MongoStore:
         self.mcx_daily = McxDailyStore(self.db, self.mcx)
         self.mcx_ru = McxRuCloseStore(self.db, self.mcx)
         self.mcx_settlements = McxSettlementStore(self.db)
-        self.mcx_backoffice = McxBackoffice(self.db, self.mcx, self.mcx_settlements)
+        self.mcx_cf_costs = McxCfCostStore(self.db, self.mcx)
+        self.mcx_backoffice = McxBackoffice(self.db, self.mcx, self.mcx_settlements, self.mcx_cf_costs)
 
     def ping(self):
         self.client.admin.command("ping")
@@ -30,6 +31,7 @@ class MongoStore:
         self.mcx_daily.ensure_indexes()
         self.mcx_ru.ensure_indexes()
         self.mcx_settlements.ensure_indexes()
+        self.mcx_cf_costs.ensure_indexes()
 
     def close(self):
         self.client.close()

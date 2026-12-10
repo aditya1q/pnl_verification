@@ -1,17 +1,15 @@
-import { Activity, ArrowDownToLine, ArrowUpFromLine, CircleCheck, Layers, Scale, TrendingUp } from "lucide-react";
+import { Activity, CircleCheck, Layers, Scale, TrendingUp } from "lucide-react";
 import Skeleton from "@/components/common/Skeleton";
 import { cn } from "@/lib/utils";
 import { count, formatDay, money, pnlClass } from "@/utils/format";
 
 const PLACEHOLDERS = [
-  ["Buy Value", ArrowDownToLine], ["Sell Value", ArrowUpFromLine], ["C/F Opening", Layers], ["Net Value", Scale],
+  ["C/F Opening", Layers], ["Net Value", Scale],
   ["Realized P&L", CircleCheck], ["Unrealized P&L", Activity], ["MTM", TrendingUp],
 ].map(([label, icon]) => ({ label, icon }));
 
 function buildCards(s) {
   return [
-    { label: "Buy Value", icon: ArrowDownToLine, value: money(s.buy_value), sub: `Qty ${count(s.buy_qty)}` },
-    { label: "Sell Value", icon: ArrowUpFromLine, value: money(s.sell_value), sub: `Qty ${count(s.sell_qty)}` },
     { label: "C/F Opening", icon: Layers, value: s.cf_as_of ? money(s.opening_value) : "—",
       sub: !s.cf_as_of ? "No Carry Forward" : s.opening_included
         ? `As of ${formatDay(s.cf_as_of)} · long ${count(s.opening_long_qty)} · short ${count(s.opening_short_qty)}`
@@ -34,7 +32,7 @@ function buildCards(s) {
 export default function SummaryCards({ summary, loading }) {
   const cards = summary ? buildCards(summary) : PLACEHOLDERS;
   return (
-    <div className={cn("grid shrink-0 grid-cols-2 gap-3 transition-opacity duration-200 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-7", summary && loading && "opacity-55")}
+    <div className={cn("grid shrink-0 grid-cols-2 gap-3 transition-opacity duration-200 sm:grid-cols-3 md:grid-cols-5", summary && loading && "opacity-55")}
       aria-busy={loading || undefined}>
       {cards.map(({ label, icon: Icon, value, sub, tone, hint }) => (
         <div key={label} title={hint} className="flex min-w-0 flex-col gap-1 rounded-xl border bg-card p-3 shadow-card transition-colors hover:border-ring/40">

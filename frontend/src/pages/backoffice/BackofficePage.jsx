@@ -5,7 +5,6 @@ import ErrorMessage from "@/components/common/ErrorMessage";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { readHashParams, VIEWS, writeHashParams } from "@/hooks/useHashView";
 import { useRemote } from "@/hooks/useRemote";
-import McxBars from "@/pages/mcx/McxBars";
 import McxPositionsTable from "@/pages/mcx/McxPositionsTable";
 import { formatDay } from "@/utils/format";
 import { PAGE_SIZE } from "./columns";
@@ -82,7 +81,6 @@ export default function BackofficePage() {
       <FilterBar filters={filters} options={options.data || { symbols: [], instruments: [] }}
         onChange={updateFilter} onReset={resetFilters} />
 
-      {mcx && <McxBars refreshKey={refreshKey} onImported={refresh} />}
       <ErrorMessage>{summary.error}</ErrorMessage>
       <SummaryCards summary={summary.data} loading={summary.loading} />
 

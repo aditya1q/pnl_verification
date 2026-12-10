@@ -208,6 +208,30 @@ async def mcx_carry_forward_import(file: UploadFile = File(...), as_of: date | N
     return _with_store(action, "MCX Carry Forward import failed")
 
 
+@app.get("/api/mcx/carry-forward/cost")
+def mcx_carry_forward_cost_status():
+    return _with_store(lambda store: store.mcx_cf_costs.check(), "Unable to read the MCX C/F cost")
+
+
+@app.post("/api/mcx/carry-forward/cost")
+async def mcx_carry_forward_cost_import(file: UploadFile = File(...)):
+    """The MCX R&U report of the C/F date: the broker's original cost of each C/F position, so Realised and
+    Unrealised split as in the broker's R&U (the C/F quantities stay those of the imported C/F)."""
+    try:
+        content = await file.read()
+    finally:
+        await file.close()
+
+    def action(store):
+        store.indexes()
+        try:
+            return store.mcx_cf_costs.import_report(content, file.filename)
+        except CarryForwardError as exc:
+            raise HTTPException(status_code=422, detail=f"MCX C/F cost not imported: {exc}") from exc
+
+    return _with_store(action, "MCX C/F cost import failed")
+
+
 @app.get("/api/mcx/net-positions/days")
 def mcx_net_position_days():
     return _with_store(lambda store: store.mcx_daily.days(), "Unable to read MCX net position days")

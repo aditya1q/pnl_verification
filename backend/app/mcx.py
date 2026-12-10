@@ -664,11 +664,58 @@ class McxCarryForwardStore(CarryForwardStore):
 IDENTITY = ("symbol", "expiry", "strike", "option_type", "instrument_name", "underlying", "security")
 
 
-class _NoBrokerCost:
-    """MCX C/F is carried at its Close Rate (the NSE / BSE default without a P&L report)."""
+CF_COST_COLLECTION = "mcx_cf_costs"
 
-    def costs(self, _as_of):
-        return {}
+
+class McxCfCostStore:
+    """The broker's original cost of the MCX C/F, from the R&U report of the C/F date (Unrealised Buy / Sell
+    Value of each open contract). With it the C/F is carried at cost, as in the broker's R&U, so Realised and
+    Unrealised split as the broker's; without it (or where the quantity differs from the C/F) at the Close Rate."""
+
+    def __init__(self, db, cf_store):
+        self.collection = db[CF_COST_COLLECTION]
+        self.cf_store = cf_store
+
+    def ensure_indexes(self):
+        self.collection.create_index([("as_of", ASCENDING)], name="ix_mcx_cf_cost_as_of")
+
+    def import_report(self, content, source_file=None):
+        report = parse_report(content, source_file)
+        cf_date = self.cf_store.cutoffs().get(EXCHANGE)
+        if not cf_date:
+            raise McxError("import the MCX C/F first; the R&U report only adds the cost of its positions.")
+        if report["as_of"] != cf_date or report.get("date_from") not in (None, cf_date):
+            raise McxError(f"this R&U report is for {report.get('date_from')} to {report['as_of']}; "
+                           f"the cost needs the single-day R&U of the C/F date {cf_date}.")
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        docs = [{"_id": p["_id"], "as_of": cf_date, "qty": p["qty"], "multiplier": p["multiplier"],
+                 "cost": p["unrealised_buy_value"] if p["qty"] > 0 else p["unrealised_sell_value"],
+                 "close_rate": p["price"], "unrealised_closing_pnl": p.get("unrealised_closing_pnl"),
+                 "source_file": source_file, "imported_at": now} for p in to_positions(report, source_file)]
+        self.collection.delete_many({})
+        if docs:
+            self.collection.insert_many(docs)
+        return {"as_of": cf_date, "contracts": len(docs), "check": self.check()}
+
+    def _usable(self, as_of=None):
+        """{_id: cost} of cost rows whose quantity equals the current C/F's."""
+        cf = {d["_id"]: d for d in self.cf_store.collection.find({}, {"qty": 1, "multiplier": 1, "as_of": 1})}
+        found = {}
+        for d in self.collection.find({"as_of": as_of} if as_of else {}):
+            position = cf.get(d["_id"])
+            if position and position.get("as_of") == d["as_of"] and \
+                    abs(_units(position["qty"], position.get("multiplier")) - _units(d["qty"], d.get("multiplier"))) < 1e-6:
+                found[d["_id"]] = float(d["cost"])
+        return found
+
+    def check(self):
+        cf_ids = set(self.cf_store.collection.distinct("_id"))
+        usable = self._usable()
+        return {"cf_positions": len(cf_ids), "with_cost": len(usable),
+                "without_cost": sorted(cf_ids - set(usable))[:10]}
+
+    def costs(self, as_of):
+        return self._usable(as_of)
 
     def lots(self, _as_of):
         return {}
@@ -1014,13 +1061,13 @@ class McxEngineCarryForward:
 class McxBackoffice(Backoffice):
     """The NSE / BSE Backoffice engine, unchanged, reading MCX's own collections."""
 
-    def __init__(self, db, cf_store, settlements):  # noqa: super().__init__ would bind the NSE / BSE collections
+    def __init__(self, db, cf_store, settlements, cf_costs=None):  # noqa: super().__init__ would bind NSE / BSE
         self.db = db
         self.market_prices = db["mcx_market_prices"]
         self.carry_forward = McxEngineCarryForward(cf_store)
         self.closing_rates = None
         self.net = db["mcx_trades"]
-        self.opening_pnl = _NoBrokerCost()
+        self.opening_pnl = cf_costs or McxCfCostStore(db, cf_store)
         self.bhavcopy = settlements
 
     @staticmethod
