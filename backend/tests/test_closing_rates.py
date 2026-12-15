@@ -187,6 +187,13 @@ class NetPositionOnlyTests(unittest.TestCase):
         # Futures: STT 5000 / cr on sells, stamp 200 / cr on buys, exchange 183 / cr both sides.
         fut = day_charges_for(NSE_BSE_DEFAULT_CHARGE_RATES, True, 1e7, 1e7)
         self.assertEqual((fut["ctt"], fut["stamp"], fut["toc"], fut["sebi"]), (5000.0, 200.0, 366.0, 20.0))
+        # BSE turnover at BSE's exchange charges; options settled ITM at expiry: STT on the long
+        # intrinsic value, SEBI on strike x qty (long and short), GST on SEBI only.
+        from app.charges import charge_totals
+        totals = charge_totals(NSE_BSE_DEFAULT_CHARGE_RATES, {
+            ("2026-11-12", "BSE_OPT"): [1e7, 0.0], ("2026-11-12", "EXERCISE"): [1e7, 2e7]}, by=None)[None]
+        self.assertEqual((totals["toc"], totals["ctt"], totals["sebi"]), (3250.0, 15000.0, 30.0))
+        self.assertAlmostEqual(totals["gst"], (3250 + 30) * 0.18, places=2)
         ChargeRateStore(self.store.db).set_rates({"stt_opt_sell": 0})
         self.assertAlmostEqual(self.bo.daily(ReportFilters())["rows"][0]["charge_detail"]["ctt"], 0.0)
         with self.assertRaises(Exception):

@@ -525,25 +525,40 @@ class Backoffice:
     def _charge_store(self):
         return ChargeRateStore(self.db)  # NSE / BSE rates
 
-    def _charge_values(self, filters):
-        """{(date, kind): [buy value, sell value]} of the period's turnover; kind FUT / OPT.
-        Expiry settlements are not trades and carry no charges."""
+    def _charge_values(self, filters, ledger=None):
+        """{(date, kind): [a, b]} of the period's charge bases: each day's turnover (kind FUT / OPT,
+        BSE_FUT / BSE_OPT; [buy value, sell value]) and, from ``ledger``, the options settled ITM
+        at expiry (kind EXERCISE; [intrinsic value of long positions, strike value of all])."""
         values = {}
         cutoffs = self.carry_forward.cutoffs()
         group_id = {"date": "$trade_date", "fut": {"$eq": [{"$substrCP": ["$instrument_name", 0, 3]}, "FUT"]}}
         for name in self._exchanges(filters):
+            prefix = "BSE_" if name == "BSE" else ""
             for doc in self.net.aggregate([
                 {"$match": self._day_match(filters, name, cutoffs)},
                 {"$group": {"_id": group_id, "buy_value": {"$sum": "$buy_value"}, "sell_value": {"$sum": "$sell_value"}}},
             ]):
-                pair = values.setdefault((doc["_id"]["date"], "FUT" if doc["_id"]["fut"] else "OPT"), [0.0, 0.0])
+                kind = prefix + ("FUT" if doc["_id"]["fut"] else "OPT")
+                pair = values.setdefault((doc["_id"]["date"], kind), [0.0, 0.0])
                 pair[0] += doc["buy_value"] or 0
                 pair[1] += doc["sell_value"] or 0
+        for found in (ledger or {}).values():
+            if found["meta"].get("option_type") not in ("CE", "PE"):
+                continue
+            strike = float(found["meta"].get("strike") or 0)
+            for day, record in found["days"]:
+                qty, price = record.get("settled_qty"), record.get("settlement_price")
+                if not qty or not price or price <= 0 or not filters.in_range(day):
+                    continue
+                pair = values.setdefault((day, "EXERCISE"), [0.0, 0.0])
+                if qty > 0:
+                    pair[0] += qty * price
+                pair[1] += abs(qty) * strike
         return values
 
-    def _charges(self, filters, by="day"):
+    def _charges(self, filters, by="day", ledger=None):
         """Statutory charges per day (``by="day"``), month or the whole period (``by=None``)."""
-        return charge_totals(self._charge_store().rates(), self._charge_values(filters), by)
+        return charge_totals(self._charge_store().rates(), self._charge_values(filters, ledger), by)
 
     def summary(self, filters: ReportFilters):
         as_of = self._as_of(filters)
@@ -582,7 +597,7 @@ class Backoffice:
             "opening_pnl": opening_pnl,
             "cumulative": cumulative,
             "as_of": as_of,
-        }, self._charges(filters, by=None).get(None))
+        }, self._charges(filters, by=None, ledger=ledger).get(None))
 
     def _day_rows(self, filters):
         ledger = self._ledger(filters, upto=filters.date_to)
@@ -610,11 +625,11 @@ class Backoffice:
         return ledger, rows
 
     def daily(self, filters: ReportFilters, sort="date", order="desc", limit=50, skip=0):
-        _, rows = self._day_rows(filters)
+        ledger, rows = self._day_rows(filters)
         key = sort if sort in DAILY_SORT_FIELDS else "date"
         rows.sort(key=lambda row: (row[key], row["date"]), reverse=(order != "asc"))
         page = rows[skip: skip + limit]
-        charges = self._charges(filters)
+        charges = self._charges(filters, ledger=ledger)
         for row in page:
             with_charges(row, charges.get(row["date"]))
         return {"total": len(rows), "rows": page}
@@ -659,7 +674,7 @@ class Backoffice:
         key = sort if sort in MONTHLY_SORT_FIELDS else "month"
         rows.sort(key=lambda row: (row[key], row["month"]), reverse=(order != "asc"))
         page = rows[skip: skip + limit]
-        charges = self._charges(filters, by="month")
+        charges = self._charges(filters, by="month", ledger=ledger)
         for row in page:
             with_charges(row, charges.get(row["month"]))
         return {"total": len(rows), "rows": page, "cf_as_of": opening["cf_as_of"]}

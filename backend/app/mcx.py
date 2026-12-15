@@ -1319,7 +1319,7 @@ class McxBackoffice(Backoffice):
     def _charge_store(self):
         return McxChargeStore(self.db)
 
-    def _charge_values(self, filters):
+    def _charge_values(self, filters, ledger=None):  # MCX expiry: devolvements and close-outs below
         """{(date, kind): [buy value, sell value]} of the period's MCX turnover.
 
         As the broker charges expiry (checked against the broker's November 2026 charges): the

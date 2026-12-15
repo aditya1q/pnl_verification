@@ -11,7 +11,8 @@ import { Input } from "@/components/ui/input";
 const rowsFor = (mcx) => [
   mcx ? ["CTT (sell side)", "ctt_fut_sell", "ctt_opt_sell"] : ["STT (sell side)", "stt_fut_sell", "stt_opt_sell"],
   ["Stamp duty (buy side)", "stamp_fut_buy", "stamp_opt_buy"],
-  ["Exchange charges (both sides)", "toc_fut", "toc_opt"],
+  ...(mcx ? [["Exchange charges (both sides)", "toc_fut", "toc_opt"]]
+    : [["NSE exchange charges (both sides)", "toc_fut", "toc_opt"], ["BSE exchange charges (both sides)", "toc_fut_bse", "toc_opt_bse"]]),
   ["SEBI fee (both sides)", "sebi_fut", "sebi_opt"],
 ];
 
@@ -59,7 +60,7 @@ export default function ChargeRatesModal({ mcx, open, onClose, onSaved }) {
             <DialogDescription>
               Rupees per crore of turnover; option turnover is the premium. GST is charged on exchange charges + SEBI fee.
               {mcx ? " On option expiry days (once the day's trades are loaded) the exchange's option close-outs carry no charges; futures converted from ITM options pay CTT + SEBI only, and delivery allocations exchange charges + SEBI only."
-                : " Same rates for NSE and BSE; expiry settlement carries no charges."}
+                : " Options settled ITM at expiry: STT on the intrinsic value of long positions (exercise STT) and the SEBI fee on strike × qty of long and short positions; futures expiry carries no charges."}
               {" "}Changing a rate recalculates every day.
             </DialogDescription>
           </DialogHeader>
@@ -73,6 +74,7 @@ export default function ChargeRatesModal({ mcx, open, onClose, onSaved }) {
                   <span>{label}</span>{field(fut)}{field(opt)}
                 </div>
               ))}
+              {!mcx && <><span>STT on exercised ITM options</span><span />{field("stt_exercise")}</>}
               <span>GST %</span>{field("gst_pct")}<span />
             </div>
           ) : !error && <div className="flex justify-center p-4"><Spinner /></div>}
