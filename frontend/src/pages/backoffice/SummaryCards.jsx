@@ -1,7 +1,8 @@
-import { Activity, CircleCheck, Layers, Scale, TrendingUp } from "lucide-react";
+import { Activity, CircleCheck, Layers, Receipt, Scale, TrendingUp } from "lucide-react";
 import Skeleton from "@/components/common/Skeleton";
 import { cn } from "@/lib/utils";
 import { count, formatDay, money, pnlClass } from "@/utils/format";
+import { chargeTitle } from "./columns";
 
 const PLACEHOLDERS = [
   ["C/F Opening", Layers], ["Net Value", Scale],
@@ -26,13 +27,17 @@ function buildCards(s) {
     { label: "MTM", icon: TrendingUp, value: money(s.broker_mtm), tone: pnlClass(s.broker_mtm),
       sub: `Realised + unrealised · change vs previous close ${money(s.mtm_pnl)}`,
       hint: "As the broker's MTM column: realised in the period + unrealised (at cost) at its end. The change vs previous close removes the unrealised carried in." },
-  ];
+  ].concat(s.charges == null ? [] : [  // MCX: statutory charges on the period's turnover
+    { label: "Charges", icon: Receipt, value: money(s.charges),
+      sub: <>Net MTM <span className={pnlClass(s.net_mtm)}>{money(s.net_mtm)}</span></>,
+      hint: `CTT, stamp duty, exchange charges, SEBI fee and GST on the period's trades. Net MTM = MTM − charges. ${chargeTitle(s.charge_detail, money)}` },
+  ]);
 }
 
 export default function SummaryCards({ summary, loading }) {
   const cards = summary ? buildCards(summary) : PLACEHOLDERS;
   return (
-    <div className={cn("grid shrink-0 grid-cols-2 gap-3 transition-opacity duration-200 sm:grid-cols-3 md:grid-cols-5", summary && loading && "opacity-55")}
+    <div className={cn("grid shrink-0 grid-cols-2 gap-3 transition-opacity duration-200 sm:grid-cols-3", cards.length > 5 ? "md:grid-cols-6" : "md:grid-cols-5", summary && loading && "opacity-55")}
       aria-busy={loading || undefined}>
       {cards.map(({ label, icon: Icon, value, sub, tone, hint }) => (
         <div key={label} title={hint} className="flex min-w-0 flex-col gap-1 rounded-xl border bg-card p-3 shadow-card transition-colors hover:border-ring/40">

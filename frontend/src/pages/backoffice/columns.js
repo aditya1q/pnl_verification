@@ -1,5 +1,22 @@
 export const PAGE_SIZE = 50;
 
+// MCX only: each statutory charge, the total and MTM after charges (not sortable).
+export const CHARGE_COLUMNS = [
+  { label: "STT / CTT", field: "ctt", align: "right" },
+  { label: "Stamp Duty", field: "stamp", align: "right" },
+  { label: "Exchange Charges", field: "toc", align: "right" },
+  { label: "SEBI Fee", field: "sebi", align: "right" },
+  { label: "GST", field: "gst", align: "right" },
+  { label: "Total Charges", field: "charges", align: "right" },
+  { label: "Net MTM (after charges)", field: "net_mtm", align: "right" },
+];
+
+// Tooltip with the charge breakdown of a row.
+export function chargeTitle(detail, money) {
+  if (!detail) return undefined;
+  return `CTT ${money(detail.ctt)} · Stamp ${money(detail.stamp)} · Exchange ${money(detail.toc)} · SEBI ${money(detail.sebi)} · GST ${money(detail.gst)}`;
+}
+
 export const DAILY_COLUMNS = [
   { key: "date", label: "Date" },
   { key: "buy_value", label: "Buy Value", align: "right" },

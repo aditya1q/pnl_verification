@@ -5,11 +5,12 @@ import Pager from "@/components/table/Pager";
 import SortHeader, { toggleSort } from "@/components/table/SortHeader";
 import { TableCell, TableRow } from "@/components/ui/table";
 import { count, formatDay, formatMonth, money, pnlClass } from "@/utils/format";
-import { MONTHLY_COLUMNS, PAGE_SIZE } from "./columns";
+import ChargeCells from "./ChargeCells";
+import { CHARGE_COLUMNS, MONTHLY_COLUMNS, PAGE_SIZE } from "./columns";
 
 // Totals for the whole filtered period, from the summary endpoint (unrealized / MTM at period end).
 // Trading days are summed from the month rows when all months are on this page.
-function TotalsRow({ s, months, rows }) {
+function TotalsRow({ s, months, rows, charges }) {
   const allShown = rows.length >= months;
   return (
     <>
@@ -23,19 +24,22 @@ function TotalsRow({ s, months, rows }) {
       <TableCell className={totalClass({ num: true, tone: pnlClass(s.broker_mtm) })} title="Realised in the period + unrealised at its end">{money(s.broker_mtm)}</TableCell>
       <TableCell className={totalClass({ num: true, tone: pnlClass(s.mtm_pnl) })}>{money(s.mtm_pnl)}</TableCell>
       <TableCell className={totalClass({ num: true })}>{allShown ? count(rows.reduce((n, r) => n + (r.trading_days || 0), 0)) : "—"}</TableCell>
+      {charges && <ChargeCells row={s} total />}
     </>
   );
 }
 
 export default function MonthlyTable({ monthly, summary, sort, setSort, page, setPage }) {
-  const header = MONTHLY_COLUMNS.map((c) => <SortHeader key={c.key} column={c} sort={sort} onSort={toggleSort(setSort, setPage)} />);
+  const charges = summary?.charges != null; // MCX
+  const columns = charges ? [...MONTHLY_COLUMNS, ...CHARGE_COLUMNS] : MONTHLY_COLUMNS;
+  const header = columns.map((c) => <SortHeader key={c.label} column={c} sort={sort} onSort={toggleSort(setSort, setPage)} />);
   const rows = monthly.data?.rows;
   return (
     <>
       <ErrorMessage>{monthly.error}</ErrorMessage>
       {rows?.length ? (
         <DataTable header={header} loading={monthly.loading}
-          totals={summary ? <TotalsRow s={summary} months={monthly.data.total} rows={rows} /> : null}
+          totals={summary ? <TotalsRow s={summary} months={monthly.data.total} rows={rows} charges={charges} /> : null}
           footer={<Pager page={page} total={monthly.data.total} pageSize={PAGE_SIZE} loading={monthly.loading} onPage={setPage} label="months" />}>
           {rows.map((row) => (
             <TableRow key={row.month}>
@@ -52,11 +56,12 @@ export default function MonthlyTable({ monthly, summary, sort, setSort, page, se
               <TableCell className={cellClass({ num: true, strong: true, tone: pnlClass(row.broker_mtm) })}>{money(row.broker_mtm)}</TableCell>
               <TableCell className={cellClass({ num: true, tone: pnlClass(row.mtm_pnl) })}>{money(row.mtm_pnl)}</TableCell>
               <TableCell className={cellClass({ num: true })}>{count(row.trading_days)}</TableCell>
+              {charges && <ChargeCells row={row} />}
             </TableRow>
           ))}
         </DataTable>
       ) : monthly.loading ? (
-        <TableSkeleton header={header} columns={MONTHLY_COLUMNS.length} />
+        <TableSkeleton header={header} columns={columns.length} />
       ) : (
         <EmptyState title="No P&L for these filters">Change the filters or upload the day's net position.</EmptyState>
       )}

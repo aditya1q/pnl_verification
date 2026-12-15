@@ -359,6 +359,64 @@ class DevolveTests(StoreTests):
         self.store.rebuild_mcx()
         self.assertAlmostEqual(self.days()["2026-11-19"], 0, places=2)
 
+    def test_tradebook_closeouts_carry_no_charges(self):
+        from app.backoffice import ReportFilters
+        # The exchange trades of 17-11 in expiry_tradebook: only the futures round trip.
+        self.store.db["expiry_tradebook"].insert_many([
+            {"trade_date": "2026-11-17", "instrument_type": "COF", "symbol": "CRUDEOIL", "expiry": "2026-11-19",
+             "strike": None, "option_type": None, "side": side, "lots": 1, "price": 8800.0, "value": 8800.0,
+             "source_file": "Trade_MCX_20261117.csv"} for side in "BS"])
+        self.store.rebuild_mcx()
+        result = self.store.mcx_devolve.import_tradebook("2026-11-17", self.store.mcx_futures_close)
+        self.assertEqual((result["devolved"][0]["sell_lots"], result["closeouts"], result["closeout_value"]),
+                         (111, 1, 2220000.0))
+        self.store.rebuild_mcx()
+        row = self.store.mcx_backoffice.daily(ReportFilters(exchange="MCX", date_from="2026-11-17",
+                                                            date_to="2026-11-17"))["rows"][0]
+        futures = 88 + 17.6 + 36.96 + 1.76 + (36.96 + 1.76) * 0.18
+        devolved = 9768 + 97.68 * 1.18  # the PE close-out (22,20,000) itself is not charged
+        self.assertAlmostEqual(row["charges"], futures + devolved, places=2)
+        self.assertAlmostEqual(self.days()["2026-11-19"], 11100 * (8800 - 8700), places=2)
+
+    def test_charges_per_day_and_rates(self):
+        from app.backoffice import ReportFilters
+        from app.mcx import McxChargeStore
+        day = ReportFilters(exchange="MCX", date_from="2026-11-17", date_to="2026-11-17")
+        # 17-11: PE sold 22,20,000 premium; futures 8,80,000 bought and 8,80,000 sold.
+        options = 1110 + 927.96 + 2.22 + (927.96 + 2.22) * 0.18   # CTT, exchange, SEBI, GST
+        futures = 88 + 17.6 + 36.96 + 1.76 + (36.96 + 1.76) * 0.18  # CTT, stamp, exchange, SEBI, GST
+        row = self.store.mcx_backoffice.daily(day)["rows"][0]
+        self.assertAlmostEqual(row["charges"], options + futures, places=2)
+        self.assertAlmostEqual(row["charge_detail"]["ctt"], 1198, places=2)
+        self.assertAlmostEqual(row["net_mtm"], row["broker_mtm"] - row["charges"], places=2)
+        # Devolved futures (111 lots sold at the 8800 close = 9,76,80,000): CTT and SEBI fee (+ GST) only.
+        self.store.mcx_devolve.set_lots("2026-11-17", "CRUDEOIL", -111)
+        self.store.rebuild_mcx()
+        devolved = 9768 + 97.68 * 1.18
+        detail = self.store.mcx_backoffice.summary(day)
+        self.assertAlmostEqual(detail["charges"], options + futures + devolved, places=2)
+        self.assertAlmostEqual(detail["charge_detail"]["stamp"], 17.6, places=2)  # no stamp / exchange charges on them
+        self.assertAlmostEqual(detail["charge_detail"]["toc"], 927.96 + 36.96, places=2)
+        month = self.store.mcx_backoffice.monthly(ReportFilters(exchange="MCX"))["rows"][0]
+        self.assertAlmostEqual(month["charges"], self.store.mcx_backoffice.summary(ReportFilters(exchange="MCX"))["charges"], places=2)
+        # A rate change applies to every day.
+        McxChargeStore(self.store.db).set_rates({"ctt_opt_sell": 0})
+        self.assertAlmostEqual(self.store.mcx_backoffice.daily(day)["rows"][0]["charges"],
+                               options + futures + devolved - 1110, places=2)
+        with self.assertRaises(Exception):
+            McxChargeStore(self.store.db).set_rates({"brokerage": 5})
+
+    def test_event_charges(self):
+        from app.mcx import DEFAULT_CHARGE_RATES, event_charges_for
+        # ZINCMINI delivery, 60 lots sold at 356.05 (2,13,63,000): exchange charges + SEBI only.
+        delivery = event_charges_for(DEFAULT_CHARGE_RATES, "DELIVERY", 0, 21363000)
+        self.assertEqual((delivery["ctt"], delivery["stamp"]), (0.0, 0.0))
+        self.assertAlmostEqual(delivery["toc"], 448.623, places=3)
+        self.assertAlmostEqual(delivery["charges"], (448.623 + 21.363) * 1.18, places=3)
+        devolved = event_charges_for(DEFAULT_CHARGE_RATES, "DEVOLVED", 1e7, 2e7)
+        self.assertEqual((devolved["ctt"], devolved["toc"], devolved["stamp"]), (2000.0, 0.0, 0.0))
+        self.assertAlmostEqual(devolved["sebi"], 30.0)
+
     def test_gross_lots_delivery_and_final_price(self):
         # Gross devolvement: 150 bought, 261 sold = net -111 lots; P&L as the net, quantities as booked.
         self.store.mcx_devolve.set_entry("2026-11-17", "CRUDEOIL", 150, 261)

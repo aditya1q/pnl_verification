@@ -13,6 +13,7 @@ from .closing_rates import ROW_SORT_FIELDS, ClosingRateError
 from .config import CORS_ORIGINS
 from .bhavcopy import BhavcopyError
 from .database import MongoStore
+from .mcx import McxChargeStore
 from .opening_pnl import OpeningPnlError
 
 # Every route needs a signed-in user (see app/auth.py); viewers may only use GET.
@@ -459,6 +460,26 @@ def mcx_final_price(body: McxFinalPrice):
             raise HTTPException(status_code=422, detail=f"MCX final price not saved: {exc}") from exc
 
     return _with_store(action, "MCX final price failed")
+
+
+class McxChargeRates(BaseModel):
+    rates: dict[str, float] = Field(description="Rupees per crore of turnover (gst_pct: percent); only the rates to change")
+
+
+@app.get("/api/mcx/charge-rates")
+def mcx_charge_rates():
+    return _with_store(lambda store: make_json_safe(McxChargeStore(store.db).status()), "Unable to read MCX charge rates")
+
+
+@app.post("/api/mcx/charge-rates")
+def mcx_set_charge_rates(body: McxChargeRates):
+    def action(store):
+        try:
+            return make_json_safe(McxChargeStore(store.db).set_rates(body.rates))
+        except CarryForwardError as exc:
+            raise HTTPException(status_code=422, detail=f"MCX charge rates not saved: {exc}") from exc
+
+    return _with_store(action, "MCX charge rates failed")
 
 
 @app.get("/api/backoffice/opening-pnl")

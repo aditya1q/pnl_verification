@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
-import { CalendarDays, CalendarRange, Layers } from "lucide-react";
+import { CalendarDays, CalendarRange, Layers, Receipt } from "lucide-react";
 import { requestJson } from "@/api/client";
 import ErrorMessage from "@/components/common/ErrorMessage";
+import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { readHashParams, VIEWS, writeHashParams } from "@/hooks/useHashView";
 import { useRemote } from "@/hooks/useRemote";
+import McxChargeRatesModal from "@/pages/mcx/McxChargeRatesModal";
 import McxPositionsTable from "@/pages/mcx/McxPositionsTable";
 import { formatDay } from "@/utils/format";
 import { PAGE_SIZE } from "./columns";
@@ -45,6 +47,7 @@ export default function BackofficePage() {
   const [dailyPage, setDailyPage] = useState(0);
   const [monthSort, setMonthSort] = useState({ key: "month", dir: "desc" });
   const [monthPage, setMonthPage] = useState(0);
+  const [ratesOpen, setRatesOpen] = useState(false);
 
   const filterKey = filterParams(filters).toString();
   const mcx = filters.exchange === "MCX";
@@ -92,6 +95,11 @@ export default function BackofficePage() {
             ))}
           </TabsList>
           <span className="text-xs text-muted-foreground">{tabHint(mainTab, positionsAsOf, mcx)}</span>
+          {mcx && (
+            <Button type="button" variant="outline" size="sm" className="ml-auto h-7 text-xs" onClick={() => setRatesOpen(true)}>
+              <Receipt /> Charge rates
+            </Button>
+          )}
         </div>
         {mainTab === "positions" && mcx ? (
           <McxPositionsTable key={`${filterKey}|${positionsAsOf}`} filters={filters} asOf={positionsAsOf} refreshKey={refreshKey} />
@@ -103,6 +111,7 @@ export default function BackofficePage() {
           <DailyTable daily={daily} summary={summary.data} sort={dailySort} setSort={setDailySort} page={dailyPage} setPage={setDailyPage} />
         )}
       </Tabs>
+      {mcx && <McxChargeRatesModal open={ratesOpen} onClose={() => setRatesOpen(false)} onSaved={refresh} />}
     </section>
   );
 }
