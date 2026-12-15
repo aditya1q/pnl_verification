@@ -14,7 +14,7 @@ export const CHARGE_COLUMNS = [
 // Tooltip with the charge breakdown of a row.
 export function chargeTitle(detail, money) {
   if (!detail) return undefined;
-  return `CTT ${money(detail.ctt)} · Stamp ${money(detail.stamp)} · Exchange ${money(detail.toc)} · SEBI ${money(detail.sebi)} · GST ${money(detail.gst)}`;
+  return `STT / CTT ${money(detail.ctt)} · Stamp ${money(detail.stamp)} · Exchange ${money(detail.toc)} · SEBI ${money(detail.sebi)} · GST ${money(detail.gst)}`;
 }
 
 export const DAILY_COLUMNS = [

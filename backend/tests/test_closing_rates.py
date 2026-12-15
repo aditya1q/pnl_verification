@@ -172,6 +172,26 @@ class NetPositionOnlyTests(unittest.TestCase):
         self.assertEqual(self.store.db.net_positions.count_documents({}), 3)
         self.assertEqual(self.bo.summary(ReportFilters())["realized_pnl"], 60.0)
 
+    def test_charges(self):
+        from app.charges import NSE_BSE_DEFAULT_CHARGE_RATES, ChargeRateStore, day_charges_for
+        # Options, 2 Nov: buy 200, sell 900 (premium). STT 900 x 15000 / 1 cr = 1.35; stamp 200 x 300 / 1 cr;
+        # exchange 1100 x 3553 / 1 cr; SEBI 1100 x 10 / 1 cr; GST 18% on exchange + SEBI.
+        self.day("02/11/2026", [(23500, "CE", 0, 0, 6, 660, 120), (23600, "CE", 20, 200, 20, 240, 13)])
+        expected = day_charges_for(NSE_BSE_DEFAULT_CHARGE_RATES, False, 200, 900)
+        self.assertAlmostEqual(expected["charges"], 1.35 + 0.006 + 0.39083 + 0.0011 + 0.39193 * 0.18, places=6)
+        row = self.bo.daily(ReportFilters())["rows"][0]
+        self.assertEqual((row["charge_detail"]["ctt"], row["charges"]), (1.35, round(expected["charges"], 2)))
+        self.assertEqual(row["net_mtm"], round(row["broker_mtm"] - row["charges"], 2))
+        self.assertEqual(self.bo.summary(ReportFilters())["charges"], row["charges"])
+        self.assertEqual(self.bo.monthly(ReportFilters())["rows"][0]["charges"], row["charges"])
+        # Futures: STT 5000 / cr on sells, stamp 200 / cr on buys, exchange 183 / cr both sides.
+        fut = day_charges_for(NSE_BSE_DEFAULT_CHARGE_RATES, True, 1e7, 1e7)
+        self.assertEqual((fut["ctt"], fut["stamp"], fut["toc"], fut["sebi"]), (5000.0, 200.0, 366.0, 20.0))
+        ChargeRateStore(self.store.db).set_rates({"stt_opt_sell": 0})
+        self.assertAlmostEqual(self.bo.daily(ReportFilters())["rows"][0]["charge_detail"]["ctt"], 0.0)
+        with self.assertRaises(Exception):
+            ChargeRateStore(self.store.db).set_rates({"ctt_opt_sell": 5})
+
 
 if __name__ == "__main__":
     unittest.main()

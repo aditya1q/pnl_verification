@@ -29,6 +29,7 @@ from pymongo import ASCENDING, DESCENDING
 
 from .backoffice import Backoffice, ReportFilters, normalize_strike
 from .carry_forward import MONTHS, CarryForwardError, CarryForwardStore, _strike, _symbol
+from .charges import CHARGE_FIELDS, CRORE, ChargeRateStore, day_charges_for, event_charges_for  # noqa: F401 (re-exported)
 
 EXCHANGE = "MCX"
 
@@ -1315,18 +1316,19 @@ class McxBackoffice(Backoffice):
                 "carry_forward": self.carry_forward.status()}
 
     # ------------------------------------------------------------------ charges
-    def _charges(self, filters, by="day"):
-        """Statutory charges on the period's traded turnover, per day (or month, or the whole period).
+    def _charge_store(self):
+        return McxChargeStore(self.db)
 
-        Futures and options are charged separately at the per-crore rates of ``McxChargeStore``;
-        option turnover is the premium. As the broker charges expiry (checked against the broker's
-        November 2026 charges): the exchange's close-out of expiring options (``mcx_expiry_closeouts``,
-        known once the day's trades are loaded) carries no charges; futures devolved from ITM options
-        carry CTT and the SEBI fee only, at the day's futures close; a delivery allocation carries the
+    def _charge_values(self, filters):
+        """{(date, kind): [buy value, sell value]} of the period's MCX turnover.
+
+        As the broker charges expiry (checked against the broker's November 2026 charges): the
+        exchange's close-out of expiring options (``mcx_expiry_closeouts``, known once the day's
+        trades are loaded) carries no charges; futures devolved from ITM options (DEVOLVED) carry CTT
+        and the SEBI fee only, at the day's futures close; a delivery allocation (DELIVERY) carries the
         exchange charges and the SEBI fee only; expiry settlements carry none (GST as usual)."""
-        rates = McxChargeStore(self.db).rates()
         query = self._day_match(filters, EXCHANGE, self.carry_forward.cutoffs())
-        values = {}  # (date, kind) -> [buy value, sell value]; kind FUT / OPT / DEVOLVED
+        values = {}
         group_id = {"date": "$trade_date", "fut": {"$eq": [{"$substrCP": ["$instrument_name", 0, 3]}, "FUT"]},
                     "devolved": {"$eq": ["$devolved", True]}, "event": "$event_kind"}
         sums = {"buy_value": {"$sum": "$buy_value"}, "sell_value": {"$sum": "$sell_value"}}
@@ -1338,47 +1340,11 @@ class McxBackoffice(Backoffice):
                 pair = values.setdefault((ident["date"], kind), [0.0, 0.0])
                 pair[0] += sign * (doc["buy_value"] or 0)
                 pair[1] += sign * (doc["sell_value"] or 0)
-        totals = {}
-        for (day, kind), (buy_value, sell_value) in values.items():
-            group = day if by == "day" else day[:7] if by == "month" else None
-            if kind in ("DEVOLVED", "DELIVERY"):
-                day_charges = event_charges_for(rates, kind, buy_value, sell_value)
-            else:
-                day_charges = day_charges_for(rates, kind == "FUT", max(buy_value, 0.0), max(sell_value, 0.0))
-            target = totals.setdefault(group, dict.fromkeys(CHARGE_FIELDS, 0.0))
-            for name in CHARGE_FIELDS:
-                target[name] += day_charges[name]
-        return {group: {name: round(value, 2) for name, value in values.items()} for group, values in totals.items()}
-
-    @staticmethod
-    def _with_charges(row, charges):
-        charges = charges or dict.fromkeys(CHARGE_FIELDS, 0.0)
-        row["charge_detail"] = charges
-        row["charges"] = charges["charges"]
-        row["net_mtm"] = round(row["broker_mtm"] - charges["charges"], 2)  # broker's NET MTM: MTM less charges
-        return row
-
-    def summary(self, filters: ReportFilters):
-        return self._with_charges(super().summary(filters), self._charges(filters, by=None).get(None))
-
-    def daily(self, filters: ReportFilters, sort="date", order="desc", limit=50, skip=0):
-        page = super().daily(filters, sort, order, limit, skip)
-        charges = self._charges(filters)
-        for row in page["rows"]:
-            self._with_charges(row, charges.get(row["date"]))
-        return page
-
-    def monthly(self, filters: ReportFilters, sort="month", order="desc", limit=50, skip=0):
-        page = super().monthly(filters, sort, order, limit, skip)
-        charges = self._charges(filters, by="month")
-        for row in page["rows"]:
-            self._with_charges(row, charges.get(row["month"]))
-        return page
+        return values
 
 
 # --------------------------------------------------------------------------- charges
 CHARGE_RATES_COLLECTION = "mcx_charge_rates"
-CRORE = 10_000_000
 # Rupees per crore of turnover (options: premium turnover), GST as a percentage.
 DEFAULT_CHARGE_RATES = {
     "ctt_fut_sell": 1000.0, "ctt_opt_sell": 5000.0,      # Commodity Transaction Tax, sell side
@@ -1387,55 +1353,10 @@ DEFAULT_CHARGE_RATES = {
     "sebi_fut": 10.0, "sebi_opt": 10.0,                  # SEBI turnover fee, both sides
     "gst_pct": 18.0,                                     # GST on transaction charges + SEBI fee
 }
-CHARGE_FIELDS = ("ctt", "stamp", "toc", "sebi", "gst", "charges")
 
 
-def day_charges_for(rates, futures, buy_value, sell_value):
-    """One day's charges on futures (``futures``) or options turnover."""
-    kind = "fut" if futures else "opt"
-    turnover = buy_value + sell_value
-    ctt = sell_value * rates[f"ctt_{kind}_sell"] / CRORE
-    stamp = buy_value * rates[f"stamp_{kind}_buy"] / CRORE
-    toc = turnover * rates[f"toc_{kind}"] / CRORE
-    sebi = turnover * rates[f"sebi_{kind}"] / CRORE
-    gst = (toc + sebi) * rates["gst_pct"] / 100
-    return {"ctt": ctt, "stamp": stamp, "toc": toc, "sebi": sebi, "gst": gst, "charges": ctt + stamp + toc + sebi + gst}
-
-
-def event_charges_for(rates, kind, buy_value, sell_value):
-    """Futures booked by an expiry event, as the broker charges them (checked against its November 2026
-    charges): DEVOLVED (ITM options -> futures) CTT on the sell side + SEBI fee; DELIVERY (a tender-period
-    allocation) exchange charges + SEBI fee. No stamp duty on either; GST on exchange charges + SEBI."""
-    turnover = buy_value + sell_value
-    ctt = sell_value * rates["ctt_fut_sell"] / CRORE if kind == "DEVOLVED" else 0.0
-    toc = turnover * rates["toc_fut"] / CRORE if kind == "DELIVERY" else 0.0
-    sebi = turnover * rates["sebi_fut"] / CRORE
-    gst = (toc + sebi) * rates["gst_pct"] / 100
-    return {"ctt": ctt, "stamp": 0.0, "toc": toc, "sebi": sebi, "gst": gst, "charges": ctt + toc + sebi + gst}
-
-
-class McxChargeStore:
+class McxChargeStore(ChargeRateStore):
     """The MCX charge rates (one document); unset rates fall back to ``DEFAULT_CHARGE_RATES``."""
 
     def __init__(self, db):
-        self.collection = db[CHARGE_RATES_COLLECTION]
-
-    def rates(self):
-        stored = self.collection.find_one({"_id": "rates"}) or {}
-        return {name: float(stored.get(name, default)) for name, default in DEFAULT_CHARGE_RATES.items()}
-
-    def status(self):
-        stored = self.collection.find_one({"_id": "rates"}) or {}
-        return {"rates": self.rates(), "defaults": DEFAULT_CHARGE_RATES, "unit": "rupees per crore of turnover",
-                "updated_at": stored.get("updated_at")}
-
-    def set_rates(self, values):
-        unknown = set(values) - set(DEFAULT_CHARGE_RATES)
-        if unknown:
-            raise CarryForwardError(f"Unknown charge rate(s): {', '.join(sorted(unknown))}")
-        for name, value in values.items():
-            if value is None or float(value) < 0:
-                raise CarryForwardError(f"{name} must be zero or more")
-        self.collection.update_one({"_id": "rates"}, {"$set": {**{k: float(v) for k, v in values.items()},
-                                                               "updated_at": datetime.now(timezone.utc)}}, upsert=True)
-        return self.status()
+        super().__init__(db, CHARGE_RATES_COLLECTION, DEFAULT_CHARGE_RATES)

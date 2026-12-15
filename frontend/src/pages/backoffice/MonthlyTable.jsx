@@ -30,7 +30,7 @@ function TotalsRow({ s, months, rows, charges }) {
 }
 
 export default function MonthlyTable({ monthly, summary, sort, setSort, page, setPage }) {
-  const charges = summary?.charges != null; // MCX
+  const charges = summary?.charges != null;
   const columns = charges ? [...MONTHLY_COLUMNS, ...CHARGE_COLUMNS] : MONTHLY_COLUMNS;
   const header = columns.map((c) => <SortHeader key={c.label} column={c} sort={sort} onSort={toggleSort(setSort, setPage)} />);
   const rows = monthly.data?.rows;

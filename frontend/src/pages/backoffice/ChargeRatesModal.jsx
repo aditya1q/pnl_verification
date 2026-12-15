@@ -8,15 +8,16 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 
 // [label, futures rate, options rate]; rupees per crore of turnover (option turnover = premium).
-const ROWS = [
-  ["CTT (sell side)", "ctt_fut_sell", "ctt_opt_sell"],
+const rowsFor = (mcx) => [
+  mcx ? ["CTT (sell side)", "ctt_fut_sell", "ctt_opt_sell"] : ["STT (sell side)", "stt_fut_sell", "stt_opt_sell"],
   ["Stamp duty (buy side)", "stamp_fut_buy", "stamp_opt_buy"],
   ["Exchange charges (both sides)", "toc_fut", "toc_opt"],
   ["SEBI fee (both sides)", "sebi_fut", "sebi_opt"],
 ];
 
-// View / edit the MCX charge rates. Calls onSaved() after a change.
-export default function McxChargeRatesModal({ open, onClose, onSaved }) {
+// View / edit the charge rates of MCX (`mcx`) or NSE / BSE. Calls onSaved() after a change.
+export default function ChargeRatesModal({ mcx, open, onClose, onSaved }) {
+  const endpoint = mcx ? "/api/mcx/charge-rates" : "/api/backoffice/charge-rates";
   const { canWrite } = useAuth();
   const [rates, setRates] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -25,8 +26,8 @@ export default function McxChargeRatesModal({ open, onClose, onSaved }) {
   useEffect(() => {
     if (!open) return;
     setError(""); setBusy(false); setRates(null);
-    requestJson("/api/mcx/charge-rates").then((r) => setRates(r.rates)).catch((err) => setError(err.message));
-  }, [open]);
+    requestJson(endpoint).then((r) => setRates(r.rates)).catch((err) => setError(err.message));
+  }, [open, endpoint]);
 
   const field = (name) => (
     <Input type="number" min="0" step="any" className="h-8 text-right tabular-nums" aria-label={name}
@@ -40,7 +41,7 @@ export default function McxChargeRatesModal({ open, onClose, onSaved }) {
     if (Object.values(values).some((v) => !Number.isFinite(v) || v < 0)) { setError("Rates must be zero or more."); return; }
     setBusy(true); setError("");
     try {
-      await postJson("/api/mcx/charge-rates", { rates: values });
+      await postJson(endpoint, { rates: values });
       onSaved(); onClose();
     } catch (err) {
       setError(err.message || "Unable to save the rates.");
@@ -54,12 +55,12 @@ export default function McxChargeRatesModal({ open, onClose, onSaved }) {
       <DialogContent className="sm:max-w-lg" showCloseButton={!busy}>
         <form onSubmit={handleSubmit} className="grid gap-4">
           <DialogHeader>
-            <DialogTitle>MCX charge rates</DialogTitle>
+            <DialogTitle>{mcx ? "MCX" : "NSE / BSE"} charge rates</DialogTitle>
             <DialogDescription>
               Rupees per crore of turnover; option turnover is the premium. GST is charged on exchange charges + SEBI fee.
-              On option expiry days (once the day's trades are loaded) the exchange's option close-outs carry no charges;
-              futures converted from ITM options pay CTT + SEBI only, and delivery allocations exchange charges + SEBI only.
-              Changing a rate recalculates every day.
+              {mcx ? " On option expiry days (once the day's trades are loaded) the exchange's option close-outs carry no charges; futures converted from ITM options pay CTT + SEBI only, and delivery allocations exchange charges + SEBI only."
+                : " Same rates for NSE and BSE; expiry settlement carries no charges."}
+              {" "}Changing a rate recalculates every day.
             </DialogDescription>
           </DialogHeader>
           {rates ? (
@@ -67,7 +68,7 @@ export default function McxChargeRatesModal({ open, onClose, onSaved }) {
               <span />
               <span className="text-right text-xs font-medium uppercase text-muted-foreground">Futures</span>
               <span className="text-right text-xs font-medium uppercase text-muted-foreground">Options</span>
-              {ROWS.map(([label, fut, opt]) => (
+              {rowsFor(mcx).map(([label, fut, opt]) => (
                 <div key={label} className="contents">
                   <span>{label}</span>{field(fut)}{field(opt)}
                 </div>

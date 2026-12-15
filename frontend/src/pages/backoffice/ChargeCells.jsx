@@ -3,7 +3,7 @@ import { TableCell } from "@/components/ui/table";
 import { money, pnlClass } from "@/utils/format";
 import { CHARGE_COLUMNS } from "./columns";
 
-// MCX charge cells of a day / month row (or the totals row): each charge, the total, and Net MTM.
+// Charge cells of a day / month row (or the totals row): each charge, the total, and Net MTM.
 export default function ChargeCells({ row, total = false }) {
   const style = total ? totalClass : cellClass;
   return CHARGE_COLUMNS.map(({ label, field }) => {

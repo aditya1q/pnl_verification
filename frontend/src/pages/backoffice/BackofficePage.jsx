@@ -6,9 +6,9 @@ import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { readHashParams, VIEWS, writeHashParams } from "@/hooks/useHashView";
 import { useRemote } from "@/hooks/useRemote";
-import McxChargeRatesModal from "@/pages/mcx/McxChargeRatesModal";
 import McxPositionsTable from "@/pages/mcx/McxPositionsTable";
 import { formatDay } from "@/utils/format";
+import ChargeRatesModal from "./ChargeRatesModal";
 import { PAGE_SIZE } from "./columns";
 import DailyTable from "./DailyTable";
 import FilterBar from "./FilterBar";
@@ -95,11 +95,9 @@ export default function BackofficePage() {
             ))}
           </TabsList>
           <span className="text-xs text-muted-foreground">{tabHint(mainTab, positionsAsOf, mcx)}</span>
-          {mcx && (
-            <Button type="button" variant="outline" size="sm" className="ml-auto h-7 text-xs" onClick={() => setRatesOpen(true)}>
-              <Receipt /> Charge rates
-            </Button>
-          )}
+          <Button type="button" variant="outline" size="sm" className="ml-auto h-7 text-xs" onClick={() => setRatesOpen(true)}>
+            <Receipt /> {mcx ? "MCX charge rates" : "NSE / BSE charge rates"}
+          </Button>
         </div>
         {mainTab === "positions" && mcx ? (
           <McxPositionsTable key={`${filterKey}|${positionsAsOf}`} filters={filters} asOf={positionsAsOf} refreshKey={refreshKey} />
@@ -111,7 +109,7 @@ export default function BackofficePage() {
           <DailyTable daily={daily} summary={summary.data} sort={dailySort} setSort={setDailySort} page={dailyPage} setPage={setDailyPage} />
         )}
       </Tabs>
-      {mcx && <McxChargeRatesModal open={ratesOpen} onClose={() => setRatesOpen(false)} onSaved={refresh} />}
+      <ChargeRatesModal mcx={mcx} open={ratesOpen} onClose={() => setRatesOpen(false)} onSaved={refresh} />
     </section>
   );
 }

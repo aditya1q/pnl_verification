@@ -27,10 +27,10 @@ function buildCards(s) {
     { label: "MTM", icon: TrendingUp, value: money(s.broker_mtm), tone: pnlClass(s.broker_mtm),
       sub: `Realised + unrealised · change vs previous close ${money(s.mtm_pnl)}`,
       hint: "As the broker's MTM column: realised in the period + unrealised (at cost) at its end. The change vs previous close removes the unrealised carried in." },
-  ].concat(s.charges == null ? [] : [  // MCX: statutory charges on the period's turnover
+  ].concat(s.charges == null ? [] : [  // statutory charges on the period's turnover
     { label: "Charges", icon: Receipt, value: money(s.charges),
       sub: <>Net MTM <span className={pnlClass(s.net_mtm)}>{money(s.net_mtm)}</span></>,
-      hint: `CTT, stamp duty, exchange charges, SEBI fee and GST on the period's trades. Net MTM = MTM − charges. ${chargeTitle(s.charge_detail, money)}` },
+      hint: `STT / CTT, stamp duty, exchange charges, SEBI fee and GST on the period's trades. Net MTM = MTM − charges. ${chargeTitle(s.charge_detail, money)}` },
   ]);
 }
 

@@ -41,6 +41,7 @@ from pymongo import ASCENDING, DESCENDING
 from .bhavcopy import BhavcopyStore
 from .broker_pnl import apply_day_lots, settle_lots
 from .carry_forward import CarryForwardStore
+from .charges import ChargeRateStore, charge_totals, with_charges
 from .closing_rates import ClosingRateStore
 from .opening_pnl import OpeningPnlStore
 
@@ -520,6 +521,30 @@ class Backoffice:
                 "net_mtm": summary.get("net_mtm") if whole else None,
                 "source_file": summary.get("source_file")}
 
+    # ------------------------------------------------------------------ charges
+    def _charge_store(self):
+        return ChargeRateStore(self.db)  # NSE / BSE rates
+
+    def _charge_values(self, filters):
+        """{(date, kind): [buy value, sell value]} of the period's turnover; kind FUT / OPT.
+        Expiry settlements are not trades and carry no charges."""
+        values = {}
+        cutoffs = self.carry_forward.cutoffs()
+        group_id = {"date": "$trade_date", "fut": {"$eq": [{"$substrCP": ["$instrument_name", 0, 3]}, "FUT"]}}
+        for name in self._exchanges(filters):
+            for doc in self.net.aggregate([
+                {"$match": self._day_match(filters, name, cutoffs)},
+                {"$group": {"_id": group_id, "buy_value": {"$sum": "$buy_value"}, "sell_value": {"$sum": "$sell_value"}}},
+            ]):
+                pair = values.setdefault((doc["_id"]["date"], "FUT" if doc["_id"]["fut"] else "OPT"), [0.0, 0.0])
+                pair[0] += doc["buy_value"] or 0
+                pair[1] += doc["sell_value"] or 0
+        return values
+
+    def _charges(self, filters, by="day"):
+        """Statutory charges per day (``by="day"``), month or the whole period (``by=None``)."""
+        return charge_totals(self._charge_store().rates(), self._charge_values(filters), by)
+
     def summary(self, filters: ReportFilters):
         as_of = self._as_of(filters)
         ledger = self._ledger(filters, upto=as_of)
@@ -543,7 +568,7 @@ class Backoffice:
             cum_realized = opening_pnl["realized_pnl"] + realized_since_cf
             cumulative = {"realized_pnl": _money(cum_realized), "unrealized_pnl": unrealized["unrealized_pnl"],
                           "total_pnl": _money(cum_realized + unrealized["unrealized_pnl"])}
-        return {
+        return with_charges({
             **values,
             **realized,
             **unrealized,
@@ -557,7 +582,7 @@ class Backoffice:
             "opening_pnl": opening_pnl,
             "cumulative": cumulative,
             "as_of": as_of,
-        }
+        }, self._charges(filters, by=None).get(None))
 
     def _day_rows(self, filters):
         ledger = self._ledger(filters, upto=filters.date_to)
@@ -588,7 +613,11 @@ class Backoffice:
         _, rows = self._day_rows(filters)
         key = sort if sort in DAILY_SORT_FIELDS else "date"
         rows.sort(key=lambda row: (row[key], row["date"]), reverse=(order != "asc"))
-        return {"total": len(rows), "rows": rows[skip: skip + limit]}
+        page = rows[skip: skip + limit]
+        charges = self._charges(filters)
+        for row in page:
+            with_charges(row, charges.get(row["date"]))
+        return {"total": len(rows), "rows": page}
 
     def monthly(self, filters: ReportFilters, sort="month", order="desc", limit=50, skip=0):
         """Month-to-month P&L built from the day rows of the month.
@@ -629,7 +658,11 @@ class Backoffice:
             rows.append(month)
         key = sort if sort in MONTHLY_SORT_FIELDS else "month"
         rows.sort(key=lambda row: (row[key], row["month"]), reverse=(order != "asc"))
-        return {"total": len(rows), "rows": rows[skip: skip + limit], "cf_as_of": opening["cf_as_of"]}
+        page = rows[skip: skip + limit]
+        charges = self._charges(filters, by="month")
+        for row in page:
+            with_charges(row, charges.get(row["month"]))
+        return {"total": len(rows), "rows": page, "cf_as_of": opening["cf_as_of"]}
 
     def position_rows(self, filters: ReportFilters, as_of=None, sort="unrealized_pnl", order="asc",
                       limit=50, skip=0):

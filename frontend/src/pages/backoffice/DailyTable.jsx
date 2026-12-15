@@ -27,7 +27,7 @@ function TotalsRow({ s, days, charges }) {
 }
 
 export default function DailyTable({ daily, summary, sort, setSort, page, setPage }) {
-  const charges = summary?.charges != null; // MCX
+  const charges = summary?.charges != null;
   const columns = charges ? [...DAILY_COLUMNS, ...CHARGE_COLUMNS] : DAILY_COLUMNS;
   const header = columns.map((c) => <SortHeader key={c.label} column={c} sort={sort} onSort={toggleSort(setSort, setPage)} />);
   const rows = daily.data?.rows;

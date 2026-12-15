@@ -13,6 +13,7 @@ from .closing_rates import ROW_SORT_FIELDS, ClosingRateError
 from .config import CORS_ORIGINS
 from .bhavcopy import BhavcopyError
 from .database import MongoStore
+from .charges import ChargeRateStore
 from .mcx import McxChargeStore
 from .opening_pnl import OpeningPnlError
 
@@ -480,6 +481,23 @@ def mcx_set_charge_rates(body: McxChargeRates):
             raise HTTPException(status_code=422, detail=f"MCX charge rates not saved: {exc}") from exc
 
     return _with_store(action, "MCX charge rates failed")
+
+
+@app.get("/api/backoffice/charge-rates")
+def charge_rates():
+    """NSE / BSE charge rates (rupees per crore of turnover)."""
+    return _with_store(lambda store: make_json_safe(ChargeRateStore(store.db).status()), "Unable to read charge rates")
+
+
+@app.post("/api/backoffice/charge-rates")
+def set_charge_rates(body: McxChargeRates):
+    def action(store):
+        try:
+            return make_json_safe(ChargeRateStore(store.db).set_rates(body.rates))
+        except CarryForwardError as exc:
+            raise HTTPException(status_code=422, detail=f"Charge rates not saved: {exc}") from exc
+
+    return _with_store(action, "Charge rates failed")
 
 
 @app.get("/api/backoffice/opening-pnl")
