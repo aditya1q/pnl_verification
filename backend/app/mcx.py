@@ -1324,11 +1324,15 @@ class McxBackoffice(Backoffice):
 
         As the broker charges expiry (checked against the broker's November 2026 charges): the
         exchange's close-out of expiring options (``mcx_expiry_closeouts``, known once the day's
-        trades are loaded) carries no charges; futures devolved from ITM options (DEVOLVED) carry CTT
-        and the SEBI fee only, at the day's futures close; a delivery allocation (DELIVERY) carries the
-        exchange charges and the SEBI fee only; expiry settlements carry none (GST as usual)."""
-        query = self._day_match(filters, EXCHANGE, self.carry_forward.cutoffs())
+        trades are loaded) is not turnover; the ITM options devolved into futures pay, as exercised
+        options (EXERCISE), CTT on the intrinsic value of the long positions (the close-out sell value)
+        and the SEBI fee on strike x qty of long and short positions; the futures they devolve into
+        (DEVOLVED) pay CTT on the sell side at the day's futures close; a delivery allocation (DELIVERY)
+        pays the exchange charges and the SEBI fee only; expiry settlements pay none (GST as usual)."""
+        cutoffs = self.carry_forward.cutoffs()
+        query = self._day_match(filters, EXCHANGE, cutoffs)
         values = {}
+        self._exercise_values(filters, cutoffs, query, values)
         group_id = {"date": "$trade_date", "fut": {"$eq": [{"$substrCP": ["$instrument_name", 0, 3]}, "FUT"]},
                     "devolved": {"$eq": ["$devolved", True]}, "event": "$event_kind"}
         sums = {"buy_value": {"$sum": "$buy_value"}, "sell_value": {"$sum": "$sell_value"}}
@@ -1342,6 +1346,23 @@ class McxBackoffice(Backoffice):
                 pair[1] += sign * (doc["sell_value"] or 0)
         return values
 
+    def _exercise_values(self, filters, cutoffs, query, values):
+        """Add {(date, "EXERCISE"): [long intrinsic value, strike value]} of the options devolved in the period."""
+        for doc in self.db[CLOSEOUT_COLLECTION].aggregate([
+                {"$match": query}, {"$group": {"_id": "$trade_date", "sell_value": {"$sum": "$sell_value"}}}]):
+            values.setdefault((doc["_id"], "EXERCISE"), [0.0, 0.0])[0] += doc["sell_value"] or 0
+        cutoff = cutoffs.get(EXCHANGE)
+        for doc in self.db[DEVOLVE_COLLECTION].find({**filters.contract_query(), "kind": {"$ne": "DELIVERY"}}):
+            day = doc["date"]
+            if not filters.in_range(day) or (cutoff and day <= cutoff) or doc.get("price") is None:
+                continue  # no price yet: not booked (rebuild_engine_inputs)
+            lot = LOT_SIZES.get(doc["underlying"]) or 1
+            if doc.get("detail"):
+                strike_value = sum(abs(d["option_lots"]) * lot * float(d["strike"]) for d in doc["detail"])
+            else:  # a hand entry without the options: the futures value is the closest known
+                strike_value = (doc["buy_lots"] + doc["sell_lots"]) * lot * doc["price"]
+            values.setdefault((day, "EXERCISE"), [0.0, 0.0])[1] += strike_value
+
 
 # --------------------------------------------------------------------------- charges
 CHARGE_RATES_COLLECTION = "mcx_charge_rates"
@@ -1351,7 +1372,8 @@ DEFAULT_CHARGE_RATES = {
     "stamp_fut_buy": 200.0, "stamp_opt_buy": 300.0,      # stamp duty, buy side
     "toc_fut": 210.0, "toc_opt": 4180.0,                 # exchange transaction charges, both sides
     "sebi_fut": 10.0, "sebi_opt": 10.0,                  # SEBI turnover fee, both sides
-    "gst_pct": 18.0,                                     # GST on transaction charges + SEBI fee
+    "ctt_exercise": 10.0,                                # CTT on the intrinsic value of long ITM options at expiry
+    "gst_pct": 18.0,                                    # GST on transaction charges + SEBI fee
 }
 
 

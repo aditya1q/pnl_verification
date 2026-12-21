@@ -46,23 +46,23 @@ def day_charges_for(rates, futures, buy_value, sell_value):
 
 def event_charges_for(rates, kind, buy_value, sell_value):
     """Futures booked by an MCX expiry event, as the broker charges them (checked against its November
-    2026 charges): DEVOLVED (ITM options -> futures) CTT on the sell side + SEBI fee; DELIVERY (a
-    tender-period allocation) exchange charges + SEBI fee. No stamp duty on either; GST on exchange
-    charges + SEBI."""
+    2026 charges): DEVOLVED (ITM options -> futures) CTT on the sell side only (their SEBI fee is on
+    the options' strike x qty, an EXERCISE charge); DELIVERY (a tender-period allocation) exchange
+    charges + SEBI fee. No stamp duty on either; GST on exchange charges + SEBI."""
     turnover = buy_value + sell_value
     ctt = sell_value * _tax_rate(rates, "fut") / CRORE if kind == "DEVOLVED" else 0.0
     toc = turnover * rates["toc_fut"] / CRORE if kind == "DELIVERY" else 0.0
-    sebi = turnover * rates["sebi_fut"] / CRORE
+    sebi = turnover * rates["sebi_fut"] / CRORE if kind == "DELIVERY" else 0.0
     gst = (toc + sebi) * rates["gst_pct"] / 100
     return {"ctt": ctt, "stamp": 0.0, "toc": toc, "sebi": sebi, "gst": gst, "charges": ctt + toc + sebi + gst}
 
 
 def exercise_charges_for(rates, intrinsic_value, strike_value):
-    """NSE / BSE options settled ITM at expiry, as the broker charges them (checked against its November
-    2026 charges): STT on the intrinsic value of long positions exercised (``intrinsic_value``) and the
-    SEBI fee on strike x qty of every ITM position exercised or assigned (``strike_value``); GST on SEBI.
-    No stamp duty or exchange charges."""
-    ctt = intrinsic_value * rates.get("stt_exercise", 0.0) / CRORE
+    """Options settled ITM at expiry (NSE / BSE) or devolved into futures (MCX), as the broker charges
+    them (checked against its November 2026 charges): STT / CTT on the intrinsic value of long positions
+    exercised (``intrinsic_value``) and the SEBI fee on strike x qty of every ITM position exercised or
+    assigned (``strike_value``); GST on SEBI. No stamp duty or exchange charges."""
+    ctt = intrinsic_value * rates.get("stt_exercise", rates.get("ctt_exercise", 0.0)) / CRORE
     sebi = strike_value * rates["sebi_opt"] / CRORE
     gst = sebi * rates["gst_pct"] / 100
     return {"ctt": ctt, "stamp": 0.0, "toc": 0.0, "sebi": sebi, "gst": gst, "charges": ctt + sebi + gst}
