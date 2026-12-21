@@ -112,6 +112,17 @@
 
   /* Soft, layered card shadow */
   --shadow-card: var(--card-shadow);
+
+  /* A missing-file indicator: on / off blink (animate-blink) */
+  --animate-blink: blink 1s steps(2, jump-none) infinite;
+  @keyframes blink {
+    0% { opacity: 1; }
+    100% { opacity: 0.15; }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-blink { animation: none; }
 }
 
 @layer base {

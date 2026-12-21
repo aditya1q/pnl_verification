@@ -527,8 +527,20 @@ class McxDailyStore:
                 "missing_days": missing, "totals": totals, "charges": report["charges"]}
 
     def days(self):
-        return [{"date": r["_id"], "contracts": r["n"], "exchange": EXCHANGE} for r in self.collection.aggregate([
-            {"$group": {"_id": "$trade_date", "n": {"$sum": 1}}}, {"$sort": {"_id": -1}}])]
+        """Imported days, with the day's other uploads: ``bhavcopy`` (the MCX bhavcopy of that day is in),
+        ``expiry_day`` (an option in that day's net position expires that day) and ``expiry_file`` (that
+        day's exchange trade file has been loaded, needed for the expiry close-outs / devolvements)."""
+        db = self.collection.database
+        bhavcopy = set(db["mcx_bhavcopy_files"].distinct("_id"))
+        expiry_days = set(self.collection.distinct("trade_date", {
+            "instrument_name": {"$regex": "^OPT"}, "$expr": {"$eq": ["$expiry_date", "$trade_date"]}}))
+        expiry_files = (set(db[TRADE_FILE_COLLECTION].distinct("_id")) | set(db[TRADEBOOK_COLLECTION].distinct("trade_date"))
+                        | set(db[CLOSEOUT_COLLECTION].distinct("trade_date"))
+                        | set(db[DEVOLVE_COLLECTION].distinct("date", {"source": {"$in": ["TRADE_FILE", "TRADEBOOK"]}})))
+        return [{"date": r["_id"], "contracts": r["n"], "exchange": EXCHANGE, "bhavcopy": r["_id"] in bhavcopy,
+                 "expiry_day": r["_id"] in expiry_days, "expiry_file": r["_id"] in expiry_files}
+                for r in self.collection.aggregate([
+                    {"$group": {"_id": "$trade_date", "n": {"$sum": 1}}}, {"$sort": {"_id": -1}}])]
 
     def rows(self, day, search="", sort="line", order="asc", limit=100, skip=0):
         """The day's rows as in the broker report (same shape as the NSE / BSE net position rows)."""
@@ -996,6 +1008,7 @@ TRADE_COLS = {"date": 0, "instrument": 7, "symbol": 10, "expiry": 12, "strike": 
 
 CLOSEOUT_COLLECTION = "mcx_expiry_closeouts"
 TRADEBOOK_COLLECTION = "expiry_tradebook"
+TRADE_FILE_COLLECTION = "mcx_trade_files"  # one doc per expiry day whose trade file was loaded
 
 
 def parse_trade_file(content, filename=None):
@@ -1114,6 +1127,13 @@ class McxDevolveStore:
         return self._import_traded(day, traded, "TRADEBOOK", ", ".join(files), futures_close)
 
     def _import_traded(self, day, traded, source, filename, futures_close):
+        result = self._apply_traded(day, traded, source, filename, futures_close)
+        self.db[TRADE_FILE_COLLECTION].replace_one({"_id": day}, {
+            "_id": day, "source": source, "source_file": filename,
+            "imported_at": datetime.now(timezone.utc).replace(tzinfo=None)}, upsert=True)
+        return result
+
+    def _apply_traded(self, day, traded, source, filename, futures_close):
         rows = list(self.db["mcx_net_positions"].find({"trade_date": day, "instrument_name": {"$regex": "^OPT"},
                                                       "expiry_date": day}))
         if not rows:

@@ -351,6 +351,15 @@ class DevolveTests(StoreTests):
         self.assertAlmostEqual(days["2026-11-17"], 11100 * (200 - 155.4), places=2)
         self.assertAlmostEqual(days["2026-11-19"], 11100 * (8800 - 8700), places=2)  # short at 8800, settled 8700
 
+    def test_days_show_the_expiry_file_status(self):
+        status = lambda: {d["date"]: (d["bhavcopy"], d["expiry_day"], d["expiry_file"]) for d in self.store.mcx_daily.days()}
+        self.assertEqual(status(), {"2026-11-17": (False, True, False), "2026-11-19": (False, False, False)})
+        # A trade file with no expiry close-out still counts as loaded.
+        content = trade_file("2026-11-17", [("FUO", "CRUDEOIL", "2026-11-17", 9000, "PE", "S", 111, 200)])
+        self.store.rebuild_mcx()
+        self.store.mcx_devolve.import_trade_file(content, "MCX_B-117_17112026.csv", self.store.mcx_futures_close)
+        self.assertEqual(status()["2026-11-17"], (False, True, True))
+
     def test_manual_lots_and_delete(self):
         self.store.mcx_devolve.set_lots("2026-11-17", "CRUDEOIL", -111)
         self.store.rebuild_mcx()

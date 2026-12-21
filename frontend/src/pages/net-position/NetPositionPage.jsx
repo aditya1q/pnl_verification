@@ -8,7 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { readHashParams, VIEWS, writeHashParams } from "@/hooks/useHashView";
 import { cn } from "@/lib/utils";
-import { McxBhavcopyModal, McxRuModal, McxTradeFileModal, McxUploadModal, McxUploadResultModal } from "@/pages/mcx/McxUploadModal";
+import { McxBhavcopyModal, McxTradeFileModal, McxUploadModal, McxUploadResultModal } from "@/pages/mcx/McxUploadModal";
 import { dateString, MONTH_NAMES, today } from "@/utils/dates";
 import { PAGE_SIZE } from "./columns";
 import NetPositionTable from "./NetPositionTable";
@@ -28,7 +28,40 @@ function initialParams() {
   };
 }
 
-export function DateStrip({ year, month, viewDate, loadedDays, onPick }) {
+// MCX per-day uploads besides the net position: one dot each, blinking while the file is missing.
+const UPLOAD_DOTS = [
+  { key: "bhavcopy", label: "MCX bhavcopy", color: "bg-sky-500", needed: () => true },
+  { key: "expiryFile", label: "Expiry trade file", color: "bg-violet-500", needed: (s) => s.expiryDay },
+];
+
+function uploadNotes(status) {
+  return UPLOAD_DOTS.filter((dot) => dot.needed(status))
+    .map((dot) => (status[dot.key] ? `${dot.label} uploaded` : `${dot.label} missing: upload it for this day`));
+}
+
+function UploadDot({ dot, status }) {
+  if (!status || !dot.needed(status)) return null;
+  const uploaded = status[dot.key];
+  return (
+    <span className="p-0.5" title={uploaded ? `${dot.label} uploaded` : `${dot.label} missing: upload it for this day`}>
+      <span className={cn("block size-1.5 rounded-full", dot.color, !uploaded && "animate-blink ring-2 ring-red-500")} />
+    </span>
+  );
+}
+
+export function UploadDotsLegend() {
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+      <span className="flex items-center gap-1.5"><span className="size-1.5 rounded-full bg-emerald-500" />Net position</span>
+      {UPLOAD_DOTS.map((dot) => (
+        <span key={dot.key} className="flex items-center gap-1.5"><span className={cn("size-1.5 rounded-full", dot.color)} />{dot.label}{dot.key === "expiryFile" && " (option expiry days)"}</span>
+      ))}
+      <span className="flex items-center gap-1.5"><span className="size-1.5 animate-blink rounded-full bg-muted-foreground ring-2 ring-red-500" />Blinking: file missing</span>
+    </div>
+  );
+}
+
+export function DateStrip({ year, month, viewDate, loadedDays, onPick, uploadStatus }) {
   const daysInMonth = new Date(year, month + 1, 0).getDate();
   return (
     <div className="grid grid-cols-8 gap-1.5 sm:grid-cols-16" role="group" aria-label="Choose date">
@@ -36,9 +69,11 @@ export function DateStrip({ year, month, viewDate, loadedDays, onPick }) {
         const value = dateString(year, month, day);
         const selected = viewDate === value;
         const hasData = loadedDays.has(value);
+        const status = uploadStatus?.get(value);
+        const notes = status ? uploadNotes(status) : [];
         return (
           <button key={value} type="button" onClick={() => onPick(value)} aria-pressed={selected}
-            title={hasData ? "Net position imported" : "No net position for this day"}
+            title={[hasData ? "Net position imported" : "No net position for this day", ...notes].join("\n")}
             className={cn(
               "relative h-8 cursor-pointer rounded-md border text-xs tabular-nums transition-colors",
               selected ? "border-primary bg-primary font-semibold text-primary-foreground shadow-sm"
@@ -46,7 +81,12 @@ export function DateStrip({ year, month, viewDate, loadedDays, onPick }) {
                   : "bg-card text-muted-foreground hover:bg-accent hover:text-accent-foreground",
             )}>
             {day} {MONTH_NAMES[month].slice(0, 3)}
-            {hasData && !selected && <span className="absolute top-1 right-1 size-1.5 rounded-full bg-emerald-500" aria-hidden="true" />}
+            {/* top-right: net position (green), bhavcopy (blue), expiry trade file (violet, expiry days) */}
+            <span className="absolute top-0.5 right-0.5 flex" aria-hidden="true">
+              {hasData && !selected && <span className="p-0.5"><span className="block size-1.5 rounded-full bg-emerald-500" /></span>}
+              <UploadDot dot={UPLOAD_DOTS[0]} status={status} />
+              <UploadDot dot={UPLOAD_DOTS[1]} status={status} />
+            </span>
           </button>
         );
       })}
@@ -64,7 +104,6 @@ export default function NetPositionPage() {
   const [uploadResult, setUploadResult] = useState(null);
   const [mcxResult, setMcxResult] = useState(null);
   const [bhavOpen, setBhavOpen] = useState(false);
-  const [ruOpen, setRuOpen] = useState(false);
   const [tradeOpen, setTradeOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState(null);
@@ -80,6 +119,10 @@ export default function NetPositionPage() {
   const selectedMonth = selected.getMonth();
   const years = Array.from({ length: 9 }, (_, i) => selectedYear - 5 + i);
   const loadedDays = useMemo(() => new Set(days.filter((d) => d.exchange === exchange).map((d) => d.date)), [days, exchange]);
+  // MCX: per day, whether the bhavcopy and (on option expiry days) the exchange trade file are uploaded.
+  const uploadStatus = useMemo(() => new Map(days.filter((d) => d.exchange === "MCX").map((d) => [d.date, {
+    bhavcopy: Boolean(d.bhavcopy), expiryDay: Boolean(d.expiry_day), expiryFile: Boolean(d.expiry_file),
+  }])), [days]);
 
   // Keep the URL in step with the selected exchange and date.
   useEffect(() => {
@@ -159,12 +202,13 @@ export default function NetPositionPage() {
               <SelectContent>{years.map((year) => <SelectItem key={year} value={String(year)}>{year}</SelectItem>)}</SelectContent>
             </Select>
             {canWrite && mcx && <Button size="sm" variant="outline" onClick={() => setTradeOpen(true)}><Upload /> Upload expiry trade file</Button>}
-            {canWrite && mcx && <Button size="sm" variant="outline" onClick={() => setRuOpen(true)}><Upload /> Upload broker R&amp;U</Button>}
             {canWrite && mcx && <Button size="sm" variant="outline" onClick={() => setBhavOpen(true)}><Upload /> Upload MCX bhavcopy</Button>}
             {canWrite && <Button size="sm" onClick={() => setUploadOpen(true)}><Upload /> {mcx ? "Upload MCX net position" : "Upload net position"}</Button>}
           </div>
         </div>
-        <DateStrip year={selectedYear} month={selectedMonth} viewDate={viewDate} loadedDays={loadedDays} onPick={changeViewDate} />
+        <DateStrip year={selectedYear} month={selectedMonth} viewDate={viewDate} loadedDays={loadedDays} onPick={changeViewDate}
+          uploadStatus={mcx ? uploadStatus : undefined} />
+        {mcx && <UploadDotsLegend />}
       </section>
 
       <NetPositionTable exchange={exchange} viewDate={viewDate} data={data} loading={loading} error={dataError}
@@ -176,7 +220,6 @@ export default function NetPositionPage() {
       <McxUploadResultModal result={mcxResult} onClose={() => setMcxResult(null)} />
       <McxBhavcopyModal open={bhavOpen && mcx} onClose={() => setBhavOpen(false)} onImported={() => setDaysKey((v) => v + 1)} />
       <McxTradeFileModal open={tradeOpen && mcx} onClose={() => setTradeOpen(false)} onImported={() => setDaysKey((v) => v + 1)} />
-      <McxRuModal open={ruOpen && mcx} onClose={() => setRuOpen(false)} onImported={() => setDaysKey((v) => v + 1)} />
     </>
   );
 }
