@@ -17,7 +17,7 @@ from .config import CORS_ORIGINS
 from .bhavcopy import BhavcopyError
 from .database import MongoStore
 from .charges import ChargeRateStore
-from .mcx import McxChargeStore
+from .mcx import NP_SORT_FIELDS, McxChargeStore
 from .opening_pnl import OpeningPnlError
 
 # Every route needs a signed-in user (see app/auth.py); viewers may only use GET.
@@ -312,11 +312,13 @@ def mcx_net_position_days():
 def mcx_net_positions(
     trade_date: date = Query(...),
     search: str | None = Query(None, max_length=100),
-    sort: str = Query("line", pattern="^(line|contract|realised_qty|realised_pnl|qty|close_rate|unrealised_closing_pnl|day_pnl|mtm)$"),
+    sort: str = Query("line"),
     order: str = Query("asc", pattern="^(asc|desc)$"),
     limit: int = Query(100, ge=1, le=1000),
     skip: int = Query(0, ge=0),
 ):
+    if sort not in NP_SORT_FIELDS:
+        raise HTTPException(status_code=400, detail=f"Unsupported sort field: {sort}")
     return _with_store(
         lambda store: make_json_safe(store.mcx_daily.rows(trade_date.isoformat(), (search or "").strip(), sort, order, limit, skip)),
         "Unable to read the MCX net position")
