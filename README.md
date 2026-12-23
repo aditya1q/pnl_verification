@@ -53,6 +53,23 @@ What the import does:
 - Re-uploading a day replaces it, so a day is never counted twice.
 - After importing, it lists weekdays since the previous report that have no report (missing, or a holiday).
 
+## Brokers (Motilal / HKKR)
+The app holds two brokers' accounts side by side, with one login.
+- **Broker switch** (top bar): every page (Net Position, Backoffice P&L, uploads, C/F, charge rates) works on the chosen broker. The browser sends it as the `X-Broker` header (`MOTILAL`, the default, or `HKKR`).
+- **Separate data, same logic:** Motilal uses `MONGODB_DATABASE` (`trade_ingestion`, unchanged). HKKR uses `HKKR_DATABASE` (default `trade_ingestion_hkkr`), with the same collections and the same import, P&L and charge code. Users and sessions stay in the Motilal database, so one login works for both.
+- **HKKR setup:** switch to HKKR and import its C/F, C/F P&L and daily net positions, as for Motilal.
+- **HKKR files** (`app/hkkr.py`): .xlsx from "HKKR GLOBAL PRIVATE LIMITED", detected from the content.
+  - **NSE / BSE** "Client - Scrip Wise Net Position" (e.g. `10412NSE.xlsx`, `10412BSE.xlsx`): upload with **Upload net position**.
+  - **MCX** "Days Net Position" (e.g. `01122026_MCX_NP.xlsx`, qty in lots): upload with **Upload MCX net position**.
+  - HKKR prints the account from the other side, so every row is checked as printed and then flipped: Buy ↔ Sell (qty and value), and Net Qty, Net Value and Profit/Loss negated. Checked against Motilal's 1 Dec 2026 report: all 186 NSE, 95 BSE and 290 MCX contracts match.
+  - An HKKR file is refused under Motilal and a Motilal file under HKKR. An NSE/BSE file is refused under MCX and the other way round.
+  - The MTM / Profit-Loss column is defined differently by each broker. It is stored as printed (flipped), but the Compare page doesn't use it to decide Match.
+- **Compare** page: pick an exchange and a date.
+  - The date strip shows which brokers uploaded that day.
+  - Net position totals and the day's Backoffice P&L appear side by side (HKKR − Motilal).
+  - Every contract is matched as Match, Different (the differing cells show Δ), Only Motilal or Only HKKR.
+  - API: `GET /api/compare/days`, `GET /api/compare/net-positions?exchange=&trade_date=`, `GET /api/compare/pnl?exchange=&trade_date=`.
+
 ## Login and roles
 Every `/api` route except `/api/health` needs a signed-in user (`backend/app/auth.py`).
 

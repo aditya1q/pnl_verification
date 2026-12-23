@@ -5,6 +5,8 @@ load_dotenv()
 
 MONGODB_URI = os.getenv("MONGODB_URI", "mongodb://localhost:27017/")
 MONGODB_DATABASE = os.getenv("MONGODB_DATABASE", "trade_ingestion")
+# HKKR, the second broker: the same collections in a database of its own (Motilal keeps MONGODB_DATABASE).
+HKKR_DATABASE = os.getenv("HKKR_DATABASE", f"{MONGODB_DATABASE}_hkkr")
 CORS_ORIGINS = [
     origin.strip()
     for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")

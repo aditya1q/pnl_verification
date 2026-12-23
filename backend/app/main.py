@@ -7,8 +7,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from .auth import require_login, router as auth_router, users_router
+from .brokers import BROKERS, BrokerMiddleware, broker_database, broker_list, current_broker
+from .hkkr import is_hkkr_report
 from .backoffice import DAILY_SORT_FIELDS, MONTHLY_SORT_FIELDS, POSITION_SORT_FIELDS, ReportFilters
 from .carry_forward import CarryForwardError
+from .compare import EXCHANGES as COMPARE_EXCHANGES, compare_days, compare_net_positions, compare_pnl
 from .closing_rates import ROW_SORT_FIELDS, ClosingRateError
 from .config import CORS_ORIGINS
 from .bhavcopy import BhavcopyError
@@ -19,6 +22,8 @@ from .opening_pnl import OpeningPnlError
 
 # Every route needs a signed-in user (see app/auth.py); viewers may only use GET.
 app = FastAPI(title="Net Position P&L API", version="2.0.0", dependencies=[Depends(require_login)])
+# The broker of the request (X-Broker header: MOTILAL, the default, or HKKR) picks its database.
+app.add_middleware(BrokerMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
@@ -53,6 +58,69 @@ def health():
 
 
 # --------------------------------------------------------------------------
+# Brokers and the daily Motilal / HKKR comparison
+# --------------------------------------------------------------------------
+
+@app.get("/api/brokers")
+def brokers():
+    return broker_list()
+
+
+def _check_broker_file(content):
+    """A net position goes to its own broker: HKKR's .xlsx only to HKKR, Motilal's reports only to Motilal."""
+    hkkr = is_hkkr_report(content)
+    if current_broker() == "HKKR" and not hkkr:
+        raise HTTPException(status_code=422, detail="This is not an HKKR net position (HKKR GLOBAL .xlsx), and the "
+                                                    "broker is set to HKKR. Switch to Motilal to upload a Motilal file.")
+    if current_broker() != "HKKR" and hkkr:
+        raise HTTPException(status_code=422, detail="This is an HKKR net position. Switch the broker (top bar) to "
+                                                    "HKKR to upload it.")
+
+
+def _with_all_brokers(action, error_prefix):
+    """``action({broker: MongoStore})`` with every broker's database (read only)."""
+    stores = {}
+    try:
+        for broker in BROKERS:
+            stores[broker] = MongoStore(broker_database(broker))
+            stores[broker].ping()
+        return jsonable_encoder(make_json_safe(action(stores)))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"{error_prefix}: {exc}") from exc
+    finally:
+        for store in stores.values():
+            store.close()
+
+
+def _compare_exchange(exchange):
+    exchange = (exchange or "").upper().strip()
+    if exchange not in COMPARE_EXCHANGES:
+        raise HTTPException(status_code=400, detail=f"exchange must be one of {', '.join(COMPARE_EXCHANGES)}.")
+    return exchange
+
+
+@app.get("/api/compare/days")
+def compare_broker_days():
+    return _with_all_brokers(compare_days, "Unable to read the brokers' days")
+
+
+@app.get("/api/compare/net-positions")
+def compare_broker_net_positions(exchange: str = Query(..., max_length=3), trade_date: date = Query(...)):
+    exchange = _compare_exchange(exchange)
+    return _with_all_brokers(lambda stores: compare_net_positions(stores, exchange, trade_date.isoformat()),
+                             "Unable to compare the net positions")
+
+
+@app.get("/api/compare/pnl")
+def compare_broker_pnl(exchange: str = Query(..., max_length=3), trade_date: date = Query(...)):
+    exchange = _compare_exchange(exchange)
+    return _with_all_brokers(lambda stores: compare_pnl(stores, exchange, trade_date.isoformat()),
+                             "Unable to compare the P&L")
+
+
+# --------------------------------------------------------------------------
 # Daily net positions and Backoffice P&L
 # --------------------------------------------------------------------------
 
@@ -84,7 +152,7 @@ def report_filters(
 
 
 def _with_store(action, error_prefix):
-    store = MongoStore()
+    store = MongoStore(broker_database())
     try:
         store.ping()
         return jsonable_encoder(action(store))
@@ -262,6 +330,7 @@ async def mcx_net_position_import(file: UploadFile = File(...), as_of: date | No
         content = await file.read()
     finally:
         await file.close()
+    _check_broker_file(content)
 
     def action(store):
         store.indexes()
@@ -617,12 +686,13 @@ def closing_rates_status():
 @app.post("/api/backoffice/closing-rates")
 async def closing_rates_import(file: UploadFile = File(...)):
     """Import the broker's daily net position report (one day): the P&L input and its Close Rates."""
-    if not file.filename or not file.filename.lower().endswith((".xls", ".csv", ".txt", ".prn")):
-        raise HTTPException(status_code=400, detail="Upload the broker's daily net position report (.xls, .csv or .txt).")
+    if not file.filename or not file.filename.lower().endswith((".xls", ".xlsx", ".csv", ".txt", ".prn")):
+        raise HTTPException(status_code=400, detail="Upload the broker's daily net position report (.xls, .xlsx, .csv or .txt).")
     try:
         content = await file.read()
     finally:
         await file.close()
+    _check_broker_file(content)
 
     def action(store):
         store.indexes()

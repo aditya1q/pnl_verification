@@ -28,6 +28,7 @@ from decimal import Decimal, InvalidOperation
 from pymongo import ASCENDING, DESCENDING
 
 from .backoffice import Backoffice, ReportFilters, normalize_strike
+from .hkkr import HkkrError, hkkr_layout, parse_hkkr_mcx
 from .carry_forward import MONTHS, CarryForwardError, CarryForwardStore, _strike, _symbol
 from .charges import CHARGE_FIELDS, CRORE, ChargeRateStore, day_charges_for, event_charges_for  # noqa: F401 (re-exported)
 
@@ -367,7 +368,12 @@ def is_net_position(content, filename=None):
 
 
 def parse_net_position(content, filename=None, as_of_hint=None):
-    """Parse and verify one day's MCX Clientwise Net Position report."""
+    """Parse and verify one day's MCX Clientwise Net Position report (or HKKR's MCX net position .xlsx)."""
+    if isinstance(content, (bytes, bytearray)) and content[:2] == b"PK" and hkkr_layout(content):
+        try:
+            return parse_hkkr_mcx(content, LOT_SIZES, as_of_hint)
+        except HkkrError as exc:
+            raise McxError(str(exc)) from exc
     lines = _np_lines(content, filename)
     joined = "\n".join(lines)
     if not re.search(r"Exch\s+Symbol\s+OPTYPE", joined):

@@ -7,6 +7,32 @@ let accessToken = null;
 let refreshing = null;
 const sessionEndedListeners = new Set();
 
+// Broker whose data the requests read and write (sent as "X-Broker"; the backend picks its database).
+// Login is shared by both brokers. The choice is remembered in this browser.
+export const BROKER_IDS = ["MOTILAL", "HKKR"];
+const BROKER_KEY = "broker";
+let currentBroker = (() => {
+  try { const saved = localStorage.getItem(BROKER_KEY); return BROKER_IDS.includes(saved) ? saved : BROKER_IDS[0]; }
+  catch { return BROKER_IDS[0]; }
+})();
+const brokerListeners = new Set();
+
+export function getBroker() {
+  return currentBroker;
+}
+
+export function setBroker(broker) {
+  if (!BROKER_IDS.includes(broker) || broker === currentBroker) return;
+  currentBroker = broker;
+  try { localStorage.setItem(BROKER_KEY, broker); } catch { /* private mode: not remembered */ }
+  brokerListeners.forEach((listener) => listener());
+}
+
+export function onBrokerChange(listener) {
+  brokerListeners.add(listener);
+  return () => brokerListeners.delete(listener);
+}
+
 export function setAccessToken(token) {
   accessToken = token || null;
 }
@@ -46,6 +72,7 @@ export function refreshSession() {
 export async function requestJson(url, options = {}, retry = true) {
   const headers = new Headers(options.headers || {});
   if (accessToken) headers.set("Authorization", `Bearer ${accessToken}`);
+  if (!headers.has("X-Broker")) headers.set("X-Broker", currentBroker);
   const response = await fetch(url, { ...options, headers, credentials: "same-origin" });
   if (response.status === 401 && retry && !url.startsWith("/api/auth/")) {
     try {

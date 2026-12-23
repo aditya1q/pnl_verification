@@ -1,5 +1,7 @@
-import { BarChart3, LayoutList } from "lucide-react";
+import { BarChart3, GitCompare, LayoutList } from "lucide-react";
+import SegmentedControl from "@/components/common/SegmentedControl";
 import { Button } from "@/components/ui/button";
+import { BROKERS, useBroker } from "@/hooks/useBroker";
 import { VIEWS } from "@/hooks/useHashView";
 import { cn } from "@/lib/utils";
 import UserMenu from "./UserMenu";
@@ -7,9 +9,12 @@ import UserMenu from "./UserMenu";
 const PAGES = [
   { view: VIEWS.NET_POSITION, href: "#netposition", label: "Net Position", icon: LayoutList },
   { view: VIEWS.BACKOFFICE, href: "#backoffice", label: "Backoffice P&L", icon: BarChart3 },
+  { view: VIEWS.COMPARE, href: "#compare", label: "Compare", icon: GitCompare },
 ];
 
 export default function TopBar({ view }) {
+  const [broker, setBroker] = useBroker();
+  const compare = view === VIEWS.COMPARE; // reads both brokers
   return (
     <header className="shrink-0 border-b bg-card">
       <div className="mx-auto flex h-14 w-full max-w-[98%] items-center gap-3 px-4">
@@ -29,7 +34,17 @@ export default function TopBar({ view }) {
             );
           })}
         </nav>
-        <div className="ml-auto border-l pl-3"><UserMenu /></div>
+        <div className="ml-auto flex items-center gap-2">
+          {compare ? (
+            <span className="text-xs font-semibold text-muted-foreground">Motilal vs HKKR</span>
+          ) : (
+            <>
+              <span className="hidden text-xs font-medium text-muted-foreground md:inline">Broker</span>
+              <SegmentedControl label="Broker" options={BROKERS} value={broker} onChange={setBroker} />
+            </>
+          )}
+        </div>
+        <div className="border-l pl-3"><UserMenu /></div>
       </div>
     </header>
   );

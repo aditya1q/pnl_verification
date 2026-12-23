@@ -162,7 +162,14 @@ class _Silent:
 
 def parse_report(content, filename):
     name = (filename or "").lower()
-    if name.endswith(".xls"):
+    if isinstance(content, (bytes, bytearray)) and content[:2] == b"PK":
+        # .xlsx: the HKKR net position (Motilal's reports are .xls / .csv / .txt and never take this branch).
+        from .hkkr import HkkrError, parse_hkkr_fo
+        try:
+            report = parse_hkkr_fo(content)
+        except HkkrError as exc:
+            raise ClosingRateError(str(exc)) from exc
+    elif name.endswith(".xls"):
         report = parse_xls_report(content)
     elif name.endswith(".csv"):
         report = parse_csv_report(content)

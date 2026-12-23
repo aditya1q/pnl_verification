@@ -7,11 +7,13 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { brokerLabel, useBroker } from "@/hooks/useBroker";
 import { cn } from "@/lib/utils";
 import { formatDate, lossText, money, pnlClass, quantity } from "@/utils/format";
 
 // Upload dialog for one day's MCX Clientwise Net Position. Calls onImported(result) on success.
 export function McxUploadModal({ open, onClose, onImported }) {
+  const [broker] = useBroker();
   const [file, setFile] = useState(null);
   const [asOf, setAsOf] = useState("");
   const [busy, setBusy] = useState(false);
@@ -38,7 +40,7 @@ export function McxUploadModal({ open, onClose, onImported }) {
       <DialogContent className="sm:max-w-md" showCloseButton={!busy}>
         <form onSubmit={handleSubmit} className="grid gap-4">
           <DialogHeader>
-            <DialogTitle>Upload MCX net position</DialogTitle>
+            <DialogTitle>Upload MCX net position · {brokerLabel(broker)}</DialogTitle>
             <DialogDescription>The broker's MCX Clientwise Net Position for one day (the day's buys and sales per contract). The date is read from the file.</DialogDescription>
           </DialogHeader>
           <div className="grid gap-2">
@@ -51,7 +53,7 @@ export function McxUploadModal({ open, onClose, onImported }) {
               <span className="grid size-9 shrink-0 place-items-center rounded-md bg-primary/10 text-primary"><FileUp className="size-5" /></span>
               <span className="flex min-w-0 flex-col">
                 <span className="truncate text-sm font-medium">{file ? file.name : "Choose MCX net position"}</span>
-                <span className="text-xs text-muted-foreground">{file ? `${(file.size / 1024).toFixed(1)} KB` : "TXT, Excel or CSV, e.g. NETPOSS25112026_MCX_B-117.txt"}</span>
+                <span className="text-xs text-muted-foreground">{file ? `${(file.size / 1024).toFixed(1)} KB` : broker === "HKKR" ? "HKKR .xlsx, e.g. 01122026_MCX_NP.xlsx" : "TXT, Excel or CSV, e.g. NETPOSS25112026_MCX_B-117.txt"}</span>
               </span>
             </label>
             <Label htmlFor="mcx-date" className="mt-1">Report date <span className="font-normal text-muted-foreground">(only if the file has no date)</span></Label>
