@@ -70,6 +70,18 @@ The app holds two brokers' accounts side by side, with one login.
   - Every contract is matched as Match, Different (the differing cells show Δ), Only Motilal or Only HKKR.
   - API: `GET /api/compare/days`, `GET /api/compare/net-positions?exchange=&trade_date=`, `GET /api/compare/pnl?exchange=&trade_date=`.
 
+## MCX lot sizes (contract master)
+MCX net positions give quantities in lots; the P&L engine needs lots × lot size (`app/mcx_contracts.py`).
+- **Where the lot sizes come from:**
+  - **Seed:** MCX contract specs, each checked against the broker's MTM or the MCX bhavcopy turnover.
+  - **The `mcx_lot_sizes` collection:** lot sizes set by hand or learned from files. It is kept in the Motilal database and shared by both brokers. A stored lot size overrides the seed.
+- **A new commodity needs no code change.** On import, an unknown commodity is learned:
+  - **From a net position (Motilal or HKKR):** its open rows prove the lot size, since MTM = Net Value + Net Qty × ClosRate × lot. The value must agree on every row. Examples: ELECDMBL 50 and NATGASLITE 500 (21 Dec 2026).
+  - **From an MCX bhavcopy:** turnover ÷ (lots × high) ≤ lot ≤ turnover ÷ (lots × low) for every traded future. The lot size is learned when exactly one whole number fits.
+  - **Squared-off rows only:** a commodity seen only in squared-off rows is imported without a lot size, because its P&L (sell − buy value) doesn't depend on it. It takes the lot size once that is known.
+- **A file that contradicts a known lot size is refused** (for example, if MCX changed it). Update it under **Backoffice → MCX → MCX lot sizes** (`GET`/`POST /api/mcx/lot-sizes`).
+- **C/F R&U report:** a new commodity's multiplier is taken from its rows (Close Value ÷ (Unrealised Qty × Close Rate)).
+
 ## Login and roles
 Every `/api` route except `/api/health` needs a signed-in user (`backend/app/auth.py`).
 

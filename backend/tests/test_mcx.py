@@ -70,10 +70,17 @@ class ParseTests(unittest.TestCase):
         with self.assertRaisesRegex(McxError, "multiplier for GOLD"):
             parse_report(report([wrong]), "x.txt")
 
-    def test_unknown_commodity_is_refused(self):
-        cotton = ("FUTCOMCOTTON30NOV2026", "FF", 0, 0, 0, 0, 1, 50000, 0, 50000, 50000)
-        with self.assertRaisesRegex(McxError, "unknown MCX commodity: COTTON"):
-            parse_report(report([cotton]), "x.txt")
+    def test_new_commodity_takes_the_multiplier_its_rows_prove(self):
+        # ELECDMBL is not in MULTIPLIERS: Close Value / (Unrealised Qty x Close Rate) = 50 on both rows.
+        dec = ("FUTCOMELECDMBL30DEC2026", "FF", 0, 0, 0, 0, 1, 301000, 0, 6052, 302600)
+        jan = ("FUTCOMELECDMBL29JAN2027", "FF", 0, 0, 0, 0, -2, 0, 627100, 6339, -633900)
+        parsed = parse_report(report([dec, jan]), "x.txt")
+        self.assertEqual(parsed["multipliers"], {"ELECDMBL": 50})
+        self.assertEqual({p["expiry"]: p["multiplier"] for p in to_positions(parsed)},
+                         {"30 DEC 2026": 50, "29 JAN 2027": 50})
+        bad = jan[:-1] + (-63390,)  # rows that disagree: the report cannot be checked
+        with self.assertRaisesRegex(McxError, "new MCX commodity ELECDMBL"):
+            parse_report(report([dec, bad]), "x.txt")
 
     def test_duplicate_contract_is_refused(self):
         with self.assertRaisesRegex(McxError, "duplicate contract"):

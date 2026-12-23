@@ -29,6 +29,7 @@ from pymongo import ASCENDING, DESCENDING
 
 from .backoffice import Backoffice, ReportFilters, normalize_strike
 from .hkkr import HkkrError, hkkr_layout, parse_hkkr_mcx
+from .mcx_contracts import LOT_SIZES, lot_from_bhavcopy, lot_from_rows  # noqa: F401 (LOT_SIZES re-exported)
 from .carry_forward import MONTHS, CarryForwardError, CarryForwardStore, _strike, _symbol
 from .charges import CHARGE_FIELDS, CRORE, ChargeRateStore, day_charges_for, event_charges_for  # noqa: F401 (re-exported)
 
@@ -225,7 +226,7 @@ def parse_report(content, filename=None, as_of_hint=None):
     if totals is None:
         raise McxError("TOTALS row not found; the file may be incomplete.")
 
-    seen = {}
+    seen, multipliers = {}, dict(MULTIPLIERS)
     for row in rows:
         key = (row["underlying"], row["expiry"], row["strike"], row["option_type"])
         if key in seen:
@@ -233,20 +234,27 @@ def parse_report(content, filename=None, as_of_hint=None):
         seen[key] = row["line"]
         if not row["qty"]:
             continue
-        if row["underlying"] not in MULTIPLIERS:
-            unknown.add(row["underlying"])
-            continue
         if row["close_rate"] <= 0:
             raise McxError(f"line {row['line']}: open position {row['security']} without a Close Rate")
-        expected = row["qty"] * row["close_rate"] * Decimal(MULTIPLIERS[row["underlying"]])
+        if row["underlying"] not in MULTIPLIERS:
+            unknown.add(row["underlying"])
+    # A commodity new to MULTIPLIERS takes the multiplier its open rows prove: Close Value / (Qty x Close Rate).
+    for underlying in sorted(unknown):
+        found = lot_from_rows([(r["qty"], r["close_rate"], r["close_value"]) for r in rows
+                               if r["underlying"] == underlying and r["qty"]], ROW_TOLERANCE)
+        if found is None:
+            raise McxError(f"new MCX commodity {underlying}: its rows do not give one Close Value / (Unrealised Qty "
+                           "x Close Rate); the report cannot be checked.")
+        multipliers[underlying] = found
+    for row in rows:
+        if not row["qty"]:
+            continue
+        expected = row["qty"] * row["close_rate"] * Decimal(multipliers[row["underlying"]])
         if abs(expected - row["close_value"]) > ROW_TOLERANCE:
             raise McxError(
                 f"line {row['line']}: {row['security']} Close Value {row['close_value']} is not "
-                f"Unrealised Qty x Close Rate x {MULTIPLIERS[row['underlying']]} ({expected}); "
+                f"Unrealised Qty x Close Rate x {multipliers[row['underlying']]} ({expected}); "
                 f"the multiplier for {row['underlying']} may have changed.")
-    if unknown:
-        raise McxError(f"unknown MCX commodity: {', '.join(sorted(unknown))}. Its multiplier must be added "
-                       "to MULTIPLIERS in backend/app/mcx.py before this report can be imported.")
 
     # Printed values are rounded to 2 decimals, so allow half a paisa per row on the sums.
     tolerance = max(Decimal("0.05"), Decimal("0.005") * len(rows))
@@ -256,7 +264,8 @@ def parse_report(content, filename=None, as_of_hint=None):
             raise McxError(f"rows do not add up to the report TOTALS for {field}: rows {parsed}, report {totals[field]}.")
     if client is None:
         client = rows[0]["client_code"] or None
-    return {"as_of": as_of, "date_from": date_from, "client": client, "rows": rows, "totals": totals}
+    return {"as_of": as_of, "date_from": date_from, "client": client, "rows": rows, "totals": totals,
+            "multipliers": {u: multipliers[u] for u in unknown}}
 
 
 def to_positions(report, source_file=None):
@@ -266,7 +275,7 @@ def to_positions(report, source_file=None):
     for row in report["rows"]:
         if not row["qty"]:
             continue
-        multiplier = Decimal(MULTIPLIERS[row["underlying"]])
+        multiplier = Decimal(_report_multiplier(report, row["underlying"]))
         qty = int(row["qty"]) if row["qty"] == row["qty"].to_integral_value() else float(row["qty"])
         symbol = _symbol(row["underlying"], row["expiry"], row["instrument_name"])
         cost = row["unrealised_buy_value"] if row["qty"] > 0 else row["unrealised_sell_value"]
@@ -300,6 +309,12 @@ def to_positions(report, source_file=None):
     return positions
 
 
+def _report_multiplier(report, underlying):
+    """The R&U multiplier of an underlying: MULTIPLIERS, else the one the report's own rows proved; None if neither."""
+    value = MULTIPLIERS.get(underlying)
+    return value if value is not None else (report.get("multipliers") or {}).get(underlying)
+
+
 def _multiplier(underlying):
     value = MULTIPLIERS.get(underlying)
     return float(value) if value is not None else None
@@ -323,13 +338,8 @@ def _weekdays_between(first, last):
 # Each row is a contract traded that day: Buy / Sale quantity in lots and value
 # in rupees, Net Qty, Net Value (= Sale - Buy), AvgRate, ClosRate and MTM. The
 # report's MTM is Net Value + Net Qty x ClosRate x lot size, which checks the
-# lot size of every row with a net quantity.
-LOT_SIZES = {
-    "ALUMINI": 1000, "ALUMINIUM": 5000, "COPPER": 2500, "CRUDEOIL": 100, "CRUDEOILM": 10,
-    "GOLD": 100, "GOLDGUINEA": 1, "GOLDM": 10, "GOLDPETAL": 1, "GOLDTEN": 1,
-    "LEAD": 5000, "LEADMINI": 1000, "NATGASMINI": 250, "NATURALGAS": 1250,
-    "SILVER": 30, "SILVER100": 10, "SILVERM": 5, "SILVERMIC": 1, "ZINC": 5000, "ZINCMINI": 1000,
-}
+# lot size of every row with a net quantity. The lot sizes are in the contract
+# master (mcx_contracts.LOT_SIZES); a new commodity's is learned from its rows.
 NP_DATES = re.compile(r"From\s*:\s*(\d\d)-(\d\d)-(\d{4})\s*To\s*:?\s*(\d\d)-(\d\d)-(\d{4})", re.IGNORECASE)
 NP_CLOSE_DATE = re.compile(r"Closing Rate Date\s*:\s*(\d\d)-(\d\d)-(\d{4})", re.IGNORECASE)
 NP_EXCHANGE = re.compile(r"Exchange\s*:\s*([A-Z]+)")
@@ -371,7 +381,7 @@ def parse_net_position(content, filename=None, as_of_hint=None):
     """Parse and verify one day's MCX Clientwise Net Position report (or HKKR's MCX net position .xlsx)."""
     if isinstance(content, (bytes, bytearray)) and content[:2] == b"PK" and hkkr_layout(content):
         try:
-            return parse_hkkr_mcx(content, LOT_SIZES, as_of_hint)
+            return parse_hkkr_mcx(content, check_lot_sizes, as_of_hint)
         except HkkrError as exc:
             raise McxError(str(exc)) from exc
     lines = _np_lines(content, filename)
@@ -424,27 +434,19 @@ def parse_net_position(content, filename=None, as_of_hint=None):
         values = {n: _np_number(t, number, n) for n, t in zip(names, numbers)}
         if opt not in NP_OPTION:
             raise McxError(f"line {number}: unknown option type {opt!r}")
-        if underlying not in LOT_SIZES:
-            raise McxError(f"line {number}: unknown MCX commodity {underlying}; its lot size must be added first.")
+        if not re.fullmatch(r"[A-Z0-9]+", underlying):
+            raise McxError(f"line {number}: unreadable MCX commodity {underlying!r}")
         try:
             day_, month, year = re.split(r"[-/.]", expiry)
             expiry_text = f"{int(day_):02d} {MONTHS[int(month) - 1]} {int(year)}"
         except (ValueError, IndexError) as exc:
             raise McxError(f"line {number}: unreadable Expiry Date {expiry!r}") from exc
         option_type = NP_OPTION[opt]
-        lot = Decimal(LOT_SIZES[underlying])
         tolerance = ROW_TOLERANCE
         if values["buy_qty"] - values["sell_qty"] != values["net_qty"]:
             raise McxError(f"line {number}: Buy Qty - Sale Qty does not equal Net Qty")
         if abs(values["sell_value"] - values["buy_value"] - values["net_value"]) > tolerance:
             raise McxError(f"line {number}: Sale Value - Buy Value does not equal Net Value")
-        expected = values["net_value"] + values["net_qty"] * values["close_rate"] * lot
-        # A cumulative report (e.g. the C/F date's net position since inception) gives options an MTM of
-        # the Net Value alone (premium paid / received); the single-day report includes Net Qty x ClosRate.
-        premium_only = option_type != "FX" and abs(values["mtm"] - values["net_value"]) <= tolerance
-        if not premium_only and abs(expected - values["mtm"]) > max(tolerance, abs(values["net_qty"]) * lot * Decimal("0.005")):
-            raise McxError(f"line {number}: MTM of {underlying} does not match lot size {lot}; "
-                           "the lot size may have changed.")
         if values["net_qty"] and values["close_rate"] <= 0:
             raise McxError(f"line {number}: open position without a ClosRate")
         key = (underlying, expiry_text, str(_strike(strike if option_type != "FX" else "")), option_type)
@@ -454,9 +456,10 @@ def parse_net_position(content, filename=None, as_of_hint=None):
         rows.append({"line": number, "underlying": underlying, "option_type": option_type, "expiry": expiry_text,
                      "strike": _strike(strike if option_type != "FX" else ""),
                      "strike_price": _np_number(strike, number, "STK"),
-                     "instrument_name": "FUTCOM" if option_type == "FX" else "OPTFUT", "lot_size": lot, **values})
+                     "instrument_name": "FUTCOM" if option_type == "FX" else "OPTFUT", **values})
     if not rows:
         raise McxError("no MCX contract rows found in the report.")
+    learned, pending = check_lot_sizes(rows, "mtm", "MTM")
     if totals is None:
         raise McxError("Client Total row not found; the file may be incomplete.")
     for name, total in totals.items():
@@ -469,7 +472,65 @@ def parse_net_position(content, filename=None, as_of_hint=None):
         hit = re.search(rf"{label}\s*:?\s*(-?[\d,]+\.?\d*)", joined)
         if hit:
             charges[field] = float(hit.group(1).replace(",", ""))
-    return {"as_of": as_of, "client": client, "rows": rows, "totals": totals, "charges": charges}
+    return {"as_of": as_of, "client": client, "rows": rows, "totals": totals, "charges": charges,
+            "learned_lot_sizes": learned, "pending_lot_sizes": pending}
+
+
+def check_lot_sizes(rows, pnl_field, pnl_label, error=None):
+    """Give every row its ``lot_size`` and check it against the row's own MTM (Net Value + Net Qty x close x lot).
+
+    A commodity missing from ``LOT_SIZES`` takes the lot size its open rows prove (``lot_from_rows``);
+    returned as ``learned`` ({underlying: lot}) for the caller to store. One with no open row is left
+    without a lot size (``pending``: its squared-off P&L does not depend on it). A known lot size that
+    the file contradicts stops the import: MCX may have changed it."""
+    error = error or McxError
+    by_underlying = {}
+    for row in rows:
+        by_underlying.setdefault(row["underlying"], []).append(row)
+    learned, pending = {}, []
+    for underlying, group in sorted(by_underlying.items()):
+        # A cumulative report (e.g. the C/F date's net position since inception) gives options an MTM of the
+        # Net Value alone (premium paid / received); the single-day report includes Net Qty x ClosRate.
+        for row in group:
+            row["_premium_only"] = (row["option_type"] != "FX" and
+                                    abs(row[pnl_field] - row["net_value"]) <= ROW_TOLERANCE)
+        lot = LOT_SIZES.get(underlying)
+        if lot is None:
+            lot = lot_from_rows([(r["net_qty"], r["close_rate"], r[pnl_field] - r["net_value"])
+                                 for r in group if not r["_premium_only"]])
+            if lot is None:
+                if any(r["net_qty"] for r in group if not r["_premium_only"]):
+                    first = next(r for r in group if r["net_qty"])
+                    raise error(f"line {first['line']}: the {pnl_label} of the new MCX commodity {underlying} does "
+                                "not give one lot size on all its rows; set its lot size under MCX > Lot sizes.")
+                pending.append(underlying)
+            else:
+                learned[underlying] = lot
+        for row in group:
+            premium_only = row.pop("_premium_only")
+            row["lot_size"] = Decimal(lot) if lot is not None else None
+            if lot is None or premium_only:
+                continue
+            lot_d = Decimal(lot)
+            expected = row["net_value"] + row["net_qty"] * row["close_rate"] * lot_d
+            if abs(expected - row[pnl_field]) > max(ROW_TOLERANCE, abs(row["net_qty"]) * lot_d * Decimal("0.005")):
+                shown = lot_from_rows([(row["net_qty"], row["close_rate"], row[pnl_field] - row["net_value"])])
+                raise error(f"line {row['line']}: {pnl_label} of {underlying} does not match lot size {lot}"
+                            + (f" (the file shows {shown})" if shown else "")
+                            + "; if MCX changed the lot size, update it under MCX > Lot sizes.")
+    return learned, pending
+
+
+def _float_or_none(value):
+    return float(value) if value is not None else None
+
+
+def _store_learned(contracts, report, source_file):
+    """Store the lot sizes a file proved for new commodities; {underlying: lot} as stored."""
+    learned = report.get("learned_lot_sizes") or {}
+    if contracts and learned:
+        learned = contracts.learn(learned, "NET_POSITION", source_file)
+    return {k: _float(v) for k, v in learned.items()}
 
 
 def _dmy_iso(day, month, year):
@@ -485,15 +546,18 @@ class McxDailyStore:
     """One MCX Clientwise Net Position per trading day after the C/F, stored like the NSE / BSE
     ``net_positions`` rows (Buy / Sale in lots), in its own collection ``mcx_net_positions``."""
 
-    def __init__(self, db, carry_forward):
+    def __init__(self, db, carry_forward, contracts=None):
         self.collection = db["mcx_net_positions"]
         self.files = db["mcx_net_position_files"]
         self.carry_forward = carry_forward
+        self.contracts = contracts
 
     def ensure_indexes(self):
         self.collection.create_index([("trade_date", ASCENDING), ("source_line", ASCENDING)], name="ix_mcx_np_date_line")
 
     def import_report(self, content, source_file=None, as_of=None):
+        if self.contracts:
+            self.contracts.load()
         report = parse_net_position(content, source_file, as_of)
         day = report["as_of"]
         cf_date = self.carry_forward.cutoffs().get(EXCHANGE)
@@ -520,17 +584,28 @@ class McxDailyStore:
             }
             for field in ("buy_qty", "buy_value", "sell_qty", "sell_value", "net_qty", "net_value", "avg_rate",
                           "close_rate", "mtm", "strike_price", "lot_size"):
-                doc[field] = _float(row[field])
+                doc[field] = _float(row[field]) if row[field] is not None else None
             docs.append(doc)
+        learned = _store_learned(self.contracts, report, source_file)
         self.collection.delete_many({"trade_date": day})
         self.collection.insert_many(docs, ordered=True)
+        self._fill_pending_lots()
         totals = {k: _float(v) for k, v in report["totals"].items()}
         self.files.replace_one({"_id": day}, {"_id": day, "source_file": source_file, "client": report["client"],
                                               "totals": totals, "charges": report["charges"], "imported_at": now},
                                upsert=True)
         return {"date": day, "client": report["client"], "contracts": len(docs),
                 "open_positions": sum(1 for d in docs if d["net_qty"]), "previous": previous,
-                "missing_days": missing, "totals": totals, "charges": report["charges"]}
+                "missing_days": missing, "totals": totals, "charges": report["charges"],
+                "new_lot_sizes": learned, "lot_size_pending": report.get("pending_lot_sizes") or []}
+
+    def _fill_pending_lots(self):
+        """Rows imported without a lot size (a new commodity seen only squared off) take it once it is known."""
+        for underlying in self.collection.distinct("underlying", {"lot_size": None}):
+            lot = LOT_SIZES.get(underlying)
+            if lot is not None:
+                self.collection.update_many({"underlying": underlying, "lot_size": None},
+                                            {"$set": {"lot_size": _float(lot)}})
 
     def days(self):
         """Imported days, with the day's other uploads: ``bhavcopy`` (the MCX bhavcopy of that day is in),
@@ -583,10 +658,13 @@ POSITION_SORT_FIELDS = {
 class McxCarryForwardStore(CarryForwardStore):
     """The MCX C/F, in its own collection (same shape as the NSE / BSE ``carry_forward``)."""
 
-    def __init__(self, db):
+    def __init__(self, db, contracts=None):
         self.collection = db["mcx_carry_forward"]
+        self.contracts = contracts
 
     def import_report(self, content, source_file=None, as_of=None):
+        if self.contracts:
+            self.contracts.load()
         if is_net_position(content, source_file):  # the C/F date's Clientwise Net Position (as for NSE / BSE)
             return self._import_net_position(content, source_file, as_of)
         report = parse_report(content, source_file, as_of)
@@ -623,6 +701,9 @@ class McxCarryForwardStore(CarryForwardStore):
                 expired += 1
                 continue
             lot = row["lot_size"]
+            if lot is None:
+                raise McxError(f"line {row['line']}: open {row['underlying']} position, but its lot size is not known "
+                               "and this report does not show it; set it under MCX > Lot sizes and upload again.")
             symbol = _symbol(row["underlying"], row["expiry"], row["instrument_name"])
             dd, mon, yyyy = row["expiry"].split()
             doc = {
@@ -646,6 +727,7 @@ class McxCarryForwardStore(CarryForwardStore):
             positions.append(doc)
         if not positions:
             raise McxError(f"no open MCX position (non-zero Net Qty) in the {day} net position.")
+        _store_learned(self.contracts, report, source_file)
         self.replace(positions, {EXCHANGE})
         futures = sum(1 for p in positions if p["option_type"] == "FX")
         return {
@@ -763,6 +845,8 @@ BHAV_ALIASES = {
     "close": ("close", "close price", "closing price", "clspric", "settlement price", "settle price"),
     "instrument": ("instrument name", "instrumentname", "instrument", "fininstrmtp"),
     "date": ("date", "trade date", "tradedate", "traddt"),
+    # UDiFF only: traded lots, turnover in rupees and the day's range give each commodity's lot size.
+    "lots": ("ttltradgvol",), "turnover": ("ttltrfval",), "low": ("lwpric",), "high": ("hghpric",),
 }
 # UDiFF FinInstrmTp -> instrument name (only the FUT/OPT prefix matters for the symbol).
 UDIFF_INSTRUMENTS = {"COF": "FUTCOM", "IDF": "FUTIDX", "FUO": "OPTFUT", "IDO": "OPTIDX"}
@@ -807,10 +891,18 @@ def parse_mcx_bhavcopy(content, filename=None):
     def get(cells, field):
         return cells[col[field]].strip() if field in col and col[field] < len(cells) else ""
 
-    rows, day = [], None
+    rows, day, lot_bounds = [], None, {}
     for cells in lines[header_at + 1:]:
         if not get(cells, "symbol") or not get(cells, "expiry"):
             continue
+        try:  # futures traded that day: value / (lots x high) <= lot size <= value / (lots x low)
+            lots, turnover = float(get(cells, "lots") or 0), float(get(cells, "turnover") or 0)
+            low, high = float(get(cells, "low") or 0), float(get(cells, "high") or 0)
+        except ValueError:
+            lots = 0
+        if lots > 0 and turnover > 0 and 0 < low <= high and get(cells, "instrument").upper() in ("COF", "IDF"):
+            lot_bounds.setdefault(get(cells, "symbol").upper(), []).append(
+                (turnover / (lots * high), turnover / (lots * low)))
         if get(cells, "date") and day is None:
             day = _bhav_date(get(cells, "date"))
         option = get(cells, "option_type").upper()
@@ -837,7 +929,8 @@ def parse_mcx_bhavcopy(content, filename=None):
                 raise McxError("bhavcopy date not found (no Date column and no date in the file name).")
             day = "-".join(found.groups())
     live = [r for r in rows if r["expiry_iso"] >= day and r["close"] > 0]
-    return {"date": day, "rows": [r for r in live if r["expiry_iso"] == day], "closes": live, "contracts": len(rows)}
+    return {"date": day, "rows": [r for r in live if r["expiry_iso"] == day], "closes": live, "contracts": len(rows),
+            "lot_bounds": lot_bounds}
 
 
 RU_COLLECTION = "mcx_ru_closes"
@@ -847,8 +940,9 @@ BHAV_CLOSE_COLLECTION = "mcx_bhav_closes"
 class McxSettlementStore:
     """Expiry-day settlement prices for the engine: an uploaded MCX bhavcopy, else the broker's expiry-day Close Rate."""
 
-    def __init__(self, db):
+    def __init__(self, db, contracts=None):
         self.db = db
+        self.contracts = contracts
         self.settlements = db["mcx_settlements"]
         self.files = db["mcx_bhavcopy_files"]
         self.closes = db[BHAV_CLOSE_COLLECTION]
@@ -890,7 +984,25 @@ class McxSettlementStore:
         summary = {"date": day, "contracts": parsed["contracts"], "closes": len(close_docs), "settlements": len(docs),
                    "source_file": filename, "imported_at": now}
         self.files.replace_one({"_id": day}, {"_id": day, **summary}, upsert=True)
+        summary.update(self._lot_sizes(parsed["lot_bounds"], filename))
         return summary
+
+    def _lot_sizes(self, lot_bounds, filename):
+        """Learn the lot size of commodities new to the contract master from the bhavcopy's turnover, and
+        flag a known lot size the day's turnover rules out (MCX may have changed it)."""
+        if self.contracts:
+            self.contracts.load()
+        found, mismatch = {}, {}
+        for underlying, bounds in lot_bounds.items():
+            known = LOT_SIZES.get(underlying)
+            if known is None:
+                found[underlying] = lot_from_bhavcopy(bounds)
+            elif not (max(b[0] for b in bounds) - 1e-6 <= float(known) <= min(b[1] for b in bounds) + 1e-6):
+                mismatch[underlying] = {"lot_size": _float(known), "bhavcopy": lot_from_bhavcopy(bounds)}
+        learned = self.contracts.learn(found, "BHAVCOPY", filename) if self.contracts else {}
+        return {"new_lot_sizes": {k: _float(v) for k, v in learned.items()},
+                "lot_size_unresolved": sorted(u for u, lot in found.items() if lot is None),
+                "lot_size_mismatch": mismatch}
 
     def replace_broker_closes(self, docs):
         self.settlements.delete_many({"source": "BROKER_CLOSE"})
@@ -968,7 +1080,7 @@ class McxRuCloseStore:
                 "expiry": row["expiry"], "strike": row["strike"], "option_type": row["option_type"],
                 "instrument_name": row["instrument_name"], "underlying": row["underlying"],
                 "close_rate": float(row["close_rate"]), "qty": _float(row["qty"]),
-                "multiplier": float(MULTIPLIERS[row["underlying"]]),
+                "multiplier": _float_or_none(_report_multiplier(report, row["underlying"])),
                 "client": report.get("client"), "source_file": source_file, "imported_at": now,
             })
         if not docs:

@@ -77,7 +77,11 @@ export function McxBhavcopyModal(props) {
   return (
     <McxFilesModal {...props} url="/api/mcx/bhavcopy" id="mcx-bhav-file" title="Upload MCX bhavcopy" choose="Choose MCX bhavcopy"
       description="MCX bhavcopy for one or more days (e.g. Bhavcopy_MCX_CO_0_0_0_20261102_F_0000.csv). Its closing price values open contracts the broker gave no closing price for that day. The date is read from the file."
-      summarize={(r) => `${quantity(r.closes)} closing prices${r.settlements ? ` · ${quantity(r.settlements)} expiring` : ""}`} />
+      summarize={(r) => [
+        `${quantity(r.closes)} closing prices${r.settlements ? ` · ${quantity(r.settlements)} expiring` : ""}`,
+        ...Object.entries(r.new_lot_sizes || {}).map(([u, lot]) => `new ${u}: lot ${quantity(lot)}`),
+        ...Object.entries(r.lot_size_mismatch || {}).map(([u, m]) => `check ${u} lot size (${quantity(m.lot_size)})`),
+      ].join(" · ")} />
   );
 }
 
@@ -203,6 +207,12 @@ export function McxUploadResultModal({ result, onClose }) {
               <Detail label="Sale value">{money(totals.sell_value)} · qty {quantity(totals.sell_qty)}</Detail>
               <Detail label="MTM of the day's trades" tone={pnlClass(totals.mtm)}>{money(totals.mtm)}</Detail>
               {charges.stamp_duty != null && <Detail label="Stamp duty">{money(charges.stamp_duty)}</Detail>}
+              {Object.keys(result.new_lot_sizes || {}).length > 0 && (
+                <Detail label="New commodity">{Object.entries(result.new_lot_sizes).map(([u, lot]) => `${u}: lot size ${quantity(lot)} (from its MTM)`).join(" · ")}</Detail>
+              )}
+              {(result.lot_size_pending || []).length > 0 && (
+                <Detail label="Lot size not known yet" warn>{result.lot_size_pending.join(", ")}: only squared-off trades, so the P&amp;L is right; set it under MCX lot sizes when known</Detail>
+              )}
               {gaps.length > 0 && (
                 <Detail label="No report for" warn>{gaps.map(formatDate).join(", ")} (upload, unless a holiday: those days&apos; trades are missing from the P&amp;L)</Detail>
               )}

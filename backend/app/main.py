@@ -155,6 +155,7 @@ def _with_store(action, error_prefix):
     store = MongoStore(broker_database())
     try:
         store.ping()
+        store.contracts.load()  # MCX lot sizes (tiny table): learned / hand-set ones from any process
         return jsonable_encoder(action(store))
     except HTTPException:
         raise
@@ -507,6 +508,32 @@ def mcx_position_event(body: McxPositionEvent):
             raise HTTPException(status_code=422, detail=f"MCX position event not saved: {exc}") from exc
 
     return _with_store(action, "MCX position event failed")
+
+
+class McxLotSize(BaseModel):
+    underlying: str = Field(max_length=30)
+    lot_size: float = Field(ge=0, description="Quantity of one lot in the price unit; 0 removes a hand-set lot size")
+    note: str | None = Field(None, max_length=200)
+
+
+@app.get("/api/mcx/lot-sizes")
+def mcx_lot_sizes():
+    """The MCX contract master: lot size of every known commodity, and where it came from."""
+    return _with_store(lambda store: make_json_safe(store.contracts.rows()), "Unable to read MCX lot sizes")
+
+
+@app.post("/api/mcx/lot-sizes")
+def mcx_set_lot_size(body: McxLotSize):
+    """Add or change a commodity's lot size (e.g. a contract MCX has just launched); the MCX P&L is rebuilt."""
+    def action(store):
+        try:
+            result = store.contracts.set(body.underlying, body.lot_size, body.note)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"MCX lot size not saved: {exc}") from exc
+        store.rebuild_mcx()
+        return make_json_safe(result)
+
+    return _with_store(action, "MCX lot size failed")
 
 
 class McxFinalPrice(BaseModel):

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { CalendarDays, CalendarRange, Layers, Receipt } from "lucide-react";
+import { CalendarDays, CalendarRange, Layers, Package, Receipt } from "lucide-react";
 import { requestJson } from "@/api/client";
 import ErrorMessage from "@/components/common/ErrorMessage";
 import { Button } from "@/components/ui/button";
@@ -9,6 +9,7 @@ import { useRemote } from "@/hooks/useRemote";
 import McxPositionsTable from "@/pages/mcx/McxPositionsTable";
 import { formatDay } from "@/utils/format";
 import ChargeRatesModal from "./ChargeRatesModal";
+import LotSizesModal from "./LotSizesModal";
 import { PAGE_SIZE } from "./columns";
 import DailyTable from "./DailyTable";
 import FilterBar from "./FilterBar";
@@ -48,6 +49,7 @@ export default function BackofficePage() {
   const [monthSort, setMonthSort] = useState({ key: "month", dir: "desc" });
   const [monthPage, setMonthPage] = useState(0);
   const [ratesOpen, setRatesOpen] = useState(false);
+  const [lotsOpen, setLotsOpen] = useState(false);
 
   const filterKey = filterParams(filters).toString();
   const mcx = filters.exchange === "MCX";
@@ -95,7 +97,12 @@ export default function BackofficePage() {
             ))}
           </TabsList>
           <span className="text-xs text-muted-foreground">{tabHint(mainTab, positionsAsOf, mcx)}</span>
-          <Button type="button" variant="outline" size="sm" className="ml-auto h-7 text-xs" onClick={() => setRatesOpen(true)}>
+          {mcx && (
+            <Button type="button" variant="outline" size="sm" className="ml-auto h-7 text-xs" onClick={() => setLotsOpen(true)}>
+              <Package /> MCX lot sizes
+            </Button>
+          )}
+          <Button type="button" variant="outline" size="sm" className={mcx ? "h-7 text-xs" : "ml-auto h-7 text-xs"} onClick={() => setRatesOpen(true)}>
             <Receipt /> {mcx ? "MCX charge rates" : "NSE / BSE charge rates"}
           </Button>
         </div>
@@ -110,6 +117,7 @@ export default function BackofficePage() {
         )}
       </Tabs>
       <ChargeRatesModal mcx={mcx} open={ratesOpen} onClose={() => setRatesOpen(false)} onSaved={refresh} />
+      <LotSizesModal open={lotsOpen && mcx} onClose={() => setLotsOpen(false)} onSaved={refresh} />
     </section>
   );
 }

@@ -196,8 +196,10 @@ def parse_hkkr_fo(content):
     return {"as_of": as_of, "client": client, "rows": out, "totals": totals}
 
 
-def parse_hkkr_mcx(content, lot_sizes, as_of_hint=None):
-    """HKKR MCX net position -> {as_of, client, rows, totals, charges} like mcx.parse_net_position."""
+def parse_hkkr_mcx(content, check_lot_sizes, as_of_hint=None):
+    """HKKR MCX net position -> {as_of, client, rows, totals, charges} like mcx.parse_net_position.
+    ``check_lot_sizes(rows, pnl_field, label, error)`` (mcx.check_lot_sizes) gives each row its lot size,
+    learns a new commodity's from its open rows and checks Profit/Loss = Net Value + Net Qty x close x lot."""
     rows = _rows(content)
     if rows is None:
         raise HkkrError("not an .xlsx file.")
@@ -222,14 +224,9 @@ def parse_hkkr_mcx(content, lot_sizes, as_of_hint=None):
             option_type, strike_text = parts[3].upper(), parts[2]
         else:
             raise HkkrError(f"line {number}: unknown instrument {instrument!r}")
-        if underlying not in lot_sizes:
-            raise HkkrError(f"line {number}: unknown MCX commodity {underlying}; its lot size must be added first.")
-        lot = Decimal(lot_sizes[underlying])
+        if not re.fullmatch(r"[A-Z0-9]+", underlying):
+            raise HkkrError(f"line {number}: unreadable MCX commodity {underlying!r}")
         printed = _printed(row, col, number)
-        expected = printed["net_value"] + printed["net_qty"] * printed["close_rate"] * lot
-        if abs(expected - printed["pl"]) > max(TOLERANCE, abs(printed["net_qty"]) * lot * Decimal("0.005")):
-            raise HkkrError(f"line {number}: Profit/Loss of {underlying} does not match lot size {lot}; "
-                            "the lot size may have changed.")
         if printed["net_qty"] and printed["close_rate"] <= 0:
             raise HkkrError(f"line {number}: open position without a Clos.Price")
         expiry = _expiry(row[col["Exp.Date"]], number)
@@ -240,11 +237,13 @@ def parse_hkkr_mcx(content, lot_sizes, as_of_hint=None):
         seen[key] = number
         out.append({"line": number, "underlying": underlying, "option_type": option_type, "expiry": expiry,
                     "strike": strike, "strike_price": Decimal(strike_text) if strike_text else Decimal(0),
-                    "instrument_name": "FUTCOM" if option_type == "FX" else "OPTFUT", "lot_size": lot,
+                    "instrument_name": "FUTCOM" if option_type == "FX" else "OPTFUT",
                     **_flip(printed)})
         out[-1]["avg_rate"] = abs(out[-1]["avg_rate"])
     if not out:
         raise HkkrError("no MCX contract rows found in the report.")
+    # Flipped, Profit/Loss (mtm) = Net Value + Net Qty x close x lot holds as printed (all three change sign).
+    learned, pending = check_lot_sizes(out, "mtm", "Profit/Loss", HkkrError)
     total = _totals_row(rows, start + 1)
     if total is None:
         raise HkkrError("report totals row ('** Totals') not found; the file may be incomplete.")
@@ -256,4 +255,5 @@ def parse_hkkr_mcx(content, lot_sizes, as_of_hint=None):
         parsed = sum(r[name] for r in out)
         if abs(parsed - value) > max(TOLERANCE, Decimal("0.005") * len(out)):
             raise HkkrError(f"rows do not add up to the report's Totals {name}: rows {parsed}, report {value}.")
-    return {"as_of": as_of, "client": client, "rows": out, "totals": totals, "charges": {}}
+    return {"as_of": as_of, "client": client, "rows": out, "totals": totals, "charges": {},
+            "learned_lot_sizes": learned, "pending_lot_sizes": pending}
