@@ -62,6 +62,10 @@ The app holds two brokers' accounts side by side, with one login.
   - **NSE / BSE** "Client - Scrip Wise Net Position" (e.g. `10412NSE.xlsx`, `10412BSE.xlsx`): upload with **Upload net position**.
   - **MCX** "Days Net Position" (e.g. `01122026_MCX_NP.xlsx`, qty in lots): upload with **Upload MCX net position**.
   - HKKR prints the account from the other side, so every row is checked as printed and then flipped: Buy ↔ Sell (qty and value), and Net Qty, Net Value and Profit/Loss negated. Checked against Motilal's 1 Dec 2026 report: all 186 NSE, 95 BSE and 290 MCX contracts match.
+  - **HKKR C/F = its "Arbitrager Statement"** (e.g. `10412_nse_25112026.xlsx`, `10412_bse_25112026.xlsx`, `mcx carry 25112026.xlsx`), one file per exchange, uploaded with **Upload C/F** on the Net Position page (shown for HKKR only; NSE/BSE tab → NSE or BSE statement, MCX tab → MCX statement).
+    - The statement of day D lists the positions brought forward *into* D (D's own trades are not in it): Avg Rate = the previous close, Close Price = D's close, Net Profit = D's MTM of the position. So the C/F is dated **D − 1**, carried at the Avg Rate, and the P&L starts from D's net position (upload HKKR's daily files from D on).
+    - Flipped like the net positions. Every row is checked (one side only, Buy − Sale = Net, values = qty × Avg Rate (× lot), Close Value, Net Profit; MCX lot sizes via the contract master) and the rows must add up to `** Totals`.
+    - Checked on 25 Nov 2026: all 84 NSE, 55 BSE and 289 MCX contracts equal Motilal's open positions at the 24 Nov close.
   - An HKKR file is refused under Motilal and a Motilal file under HKKR. An NSE/BSE file is refused under MCX and the other way round.
   - The MTM / Profit-Loss column is defined differently by each broker. It is stored as printed (flipped), but the Compare page doesn't use it to decide Match.
 - **Compare** page: pick an exchange and a date.

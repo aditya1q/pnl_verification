@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 from .auth import require_login, router as auth_router, users_router
 from .brokers import BROKERS, BrokerMiddleware, broker_database, broker_list, current_broker
-from .hkkr import is_hkkr_report
+from .hkkr import is_hkkr_report, is_hkkr_statement
 from .backoffice import DAILY_SORT_FIELDS, MONTHLY_SORT_FIELDS, POSITION_SORT_FIELDS, ReportFilters
 from .carry_forward import CarryForwardError
 from .compare import EXCHANGES as COMPARE_EXCHANGES, compare_days, compare_net_positions, compare_pnl
@@ -218,18 +218,26 @@ def carry_forward_status():
 
 @app.post("/api/backoffice/carry-forward")
 async def carry_forward_import(file: UploadFile = File(...)):
-    """Import a broker net position report as the Carry Forward (replaces the previous C/F)."""
-    if not file.filename or not file.filename.lower().endswith((".txt", ".csv", ".prn")):
-        raise HTTPException(status_code=400, detail="Upload the net position report (.txt).")
+    """Import a broker net position report as the Carry Forward (replaces the previous C/F).
+    HKKR: its NSE or BSE "Arbitrager Statement" (.xlsx), replacing that exchange's C/F."""
+    if not file.filename or not file.filename.lower().endswith((".txt", ".csv", ".prn", ".xlsx")):
+        raise HTTPException(status_code=400, detail="Upload the net position report (.txt), or HKKR's statement (.xlsx).")
     try:
-        text = (await file.read()).decode("utf-8", errors="replace")
+        content = await file.read()
     finally:
         await file.close()
+    _check_broker_file(content)
+    hkkr_statement = is_hkkr_statement(content)
+    if current_broker() == "HKKR" and not hkkr_statement:
+        raise HTTPException(status_code=422, detail="The HKKR Carry Forward is its Arbitrager Statement .xlsx "
+                                                    "(e.g. 10412_nse_25112026.xlsx); this file is not one.")
 
     def action(store):
         store.indexes()
         try:
-            return store.backoffice.carry_forward.import_report(text, file.filename)
+            if hkkr_statement:
+                return store.backoffice.carry_forward.import_hkkr_statement(content, file.filename)
+            return store.backoffice.carry_forward.import_report(content.decode("utf-8", errors="replace"), file.filename)
         except CarryForwardError as exc:
             raise HTTPException(status_code=422, detail=f"Carry Forward not imported: {exc}") from exc
 
@@ -266,6 +274,10 @@ async def mcx_carry_forward_import(file: UploadFile = File(...), as_of: date | N
         content = await file.read()
     finally:
         await file.close()
+    _check_broker_file(content)
+    if current_broker() == "HKKR" and not is_hkkr_statement(content):
+        raise HTTPException(status_code=422, detail="The HKKR MCX Carry Forward is its Arbitrager Statement .xlsx "
+                                                    "(e.g. mcx carry 25112026.xlsx); this file is not one.")
 
     def action(store):
         store.indexes()

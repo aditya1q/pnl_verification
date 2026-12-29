@@ -6,10 +6,12 @@ import SegmentedControl from "@/components/common/SegmentedControl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { useBroker } from "@/hooks/useBroker";
 import { readHashParams, VIEWS, writeHashParams } from "@/hooks/useHashView";
 import { cn } from "@/lib/utils";
 import { McxBhavcopyModal, McxTradeFileModal, McxUploadModal, McxUploadResultModal } from "@/pages/mcx/McxUploadModal";
 import { dateString, MONTH_NAMES, today } from "@/utils/dates";
+import CfUploadModal from "./CfUploadModal";
 import { PAGE_SIZE } from "./columns";
 import NetPositionTable from "./NetPositionTable";
 import UploadModal from "./UploadModal";
@@ -105,6 +107,8 @@ export default function NetPositionPage() {
   const [mcxResult, setMcxResult] = useState(null);
   const [bhavOpen, setBhavOpen] = useState(false);
   const [tradeOpen, setTradeOpen] = useState(false);
+  const [cfOpen, setCfOpen] = useState(false);
+  const [broker] = useBroker();
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState(null);
   const [dataError, setDataError] = useState("");
@@ -201,6 +205,7 @@ export default function NetPositionPage() {
               <SelectTrigger size="sm" className="w-[88px]" aria-label="Year"><SelectValue /></SelectTrigger>
               <SelectContent>{years.map((year) => <SelectItem key={year} value={String(year)}>{year}</SelectItem>)}</SelectContent>
             </Select>
+            {canWrite && broker === "HKKR" && <Button size="sm" variant="outline" onClick={() => setCfOpen(true)}><Upload /> Upload C/F</Button>}
             {canWrite && mcx && <Button size="sm" variant="outline" onClick={() => setTradeOpen(true)}><Upload /> Upload expiry trade file</Button>}
             {canWrite && mcx && <Button size="sm" variant="outline" onClick={() => setBhavOpen(true)}><Upload /> Upload MCX bhavcopy</Button>}
             {canWrite && <Button size="sm" onClick={() => setUploadOpen(true)}><Upload /> {mcx ? "Upload MCX net position" : "Upload net position"}</Button>}
@@ -219,6 +224,7 @@ export default function NetPositionPage() {
       <UploadResultModal result={uploadResult} onClose={() => setUploadResult(null)} />
       <McxUploadResultModal result={mcxResult} onClose={() => setMcxResult(null)} />
       <McxBhavcopyModal open={bhavOpen && mcx} onClose={() => setBhavOpen(false)} onImported={() => setDaysKey((v) => v + 1)} />
+      <CfUploadModal open={cfOpen && broker === "HKKR"} mcx={mcx} onClose={() => setCfOpen(false)} onImported={() => setDaysKey((v) => v + 1)} />
       <McxTradeFileModal open={tradeOpen && mcx} onClose={() => setTradeOpen(false)} onImported={() => setDaysKey((v) => v + 1)} />
     </>
   );

@@ -15,12 +15,16 @@ columns the purchases, and Net Qty, Net Value and Profit/Loss have the opposite 
 contract against Motilal's report of the same day). Every row is checked as printed, then flipped:
 buy <-> sell (qty and value), net qty / net value / P&L negated. Close and Avg rate are unchanged, except
 that the MCX Avg Rate is stored positive, as Motilal prints it (HKKR prints some MCX options negative).
+
+The C/F comes as HKKR's "Arbitrager Statement" (e.g. 10412_nse_25112026.xlsx, mcx carry 25112026.xlsx), one file
+per exchange: see ``parse_hkkr_statement``.
 """
 
 from __future__ import annotations
 
 import io
 import re
+from datetime import date, timedelta
 from decimal import Decimal
 
 from .carry_forward import MONTHS, _strike
@@ -29,6 +33,13 @@ MARK = "HKKR GLOBAL"
 DATE_RANGE = re.compile(r"From\s*:?\s*(\d\d)-(\d\d)-(\d{4})\s+To\s*:?\s*(\d\d)-(\d\d)-(\d{4})", re.IGNORECASE)
 FO_INSTRUMENTS = {"FUTN": "FUTIDX", "OPTN": "OPTIDX", "FUTS": "FUTSTK", "OPTS": "OPTSTK"}
 TOLERANCE = Decimal("0.05")
+STATEMENT = "ARBITRAGER STATEMENT"
+STATEMENT_EXCHANGES = {"NFO": "NSE", "BFO": "BSE", "MCXCO": "MCX"}
+STATEMENT_HEADER = (["Symbol", "Exchange", "Strike", "Option", "Expiry", "Buy", "Sale", "Net", "Buy", "Sale", "Net",
+                     "Avg", "Close", "Close", "Net Profit"],
+                    ["", "", "Price", "Type", "Date", "Qty", "Qty", "Qty", "Value", "Value", "Value", "Rate", "Price",
+                     "Value", "Loss"])
+INDEX_UNDERLYINGS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX", "BANKEX", "SENSEX50"}
 
 
 class HkkrError(ValueError):
@@ -60,11 +71,23 @@ def is_hkkr_report(content):
     return bool(rows) and any(MARK in _text(c).upper() for row in rows[:5] for c in row)
 
 
+def _is_statement(rows):
+    return any(STATEMENT in _text(c).upper() for row in rows[:5] for c in row)
+
+
+def is_hkkr_statement(content):
+    """True for HKKR's "Arbitrager Statement" .xlsx (its C/F file)."""
+    rows = _rows(content)
+    return bool(rows) and any(MARK in _text(c).upper() for row in rows[:5] for c in row) and _is_statement(rows)
+
+
 def hkkr_layout(content):
-    """"FO" (NSE / BSE), "MCX", or None (not an HKKR net position)."""
+    """"FO" (NSE / BSE), "MCX", "STATEMENT" (the C/F statement), or None (not an HKKR file)."""
     rows = _rows(content)
     if not rows or not any(MARK in _text(c).upper() for row in rows[:5] for c in row):
         return None
+    if _is_statement(rows):
+        return "STATEMENT"
     header = _header(rows)[1]
     if header is None:
         return None
@@ -96,7 +119,7 @@ def _client(rows):
         for cell in row:
             found = re.match(r"Client\s*:\s*(.+)", _text(cell))  # "Client : 10412 MOFSL" (not the title row)
             if found:
-                return " ".join(found.group(1).split())
+                return " ".join(re.split(r"\s+Fin\.?\s*Balance", found.group(1))[0].split())
     return None
 
 
@@ -157,6 +180,9 @@ def parse_hkkr_fo(content):
     if rows is None:
         raise HkkrError("not an .xlsx file.")
     start, col = _header(rows)
+    if col is None and _is_statement(rows):
+        raise HkkrError("this is the HKKR Arbitrager Statement, the Carry Forward file; upload it with "
+                        "'Upload C/F', not as a day's net position.")
     if col is None:
         raise HkkrError("column header row (Instrument, Exp.Date, ... Clos.Price) not found.")
     if "Strike Price" not in col:
@@ -204,6 +230,9 @@ def parse_hkkr_mcx(content, check_lot_sizes, as_of_hint=None):
     if rows is None:
         raise HkkrError("not an .xlsx file.")
     start, col = _header(rows)
+    if col is None and _is_statement(rows):
+        raise HkkrError("this is the HKKR Arbitrager Statement, the Carry Forward file; upload it with "
+                        "'Upload C/F', not as a day's net position.")
     if col is None:
         raise HkkrError("column header row (Instrument, Exp.Date, ... Clos.Price) not found.")
     if "Strike Price" in col:
@@ -256,4 +285,146 @@ def parse_hkkr_mcx(content, check_lot_sizes, as_of_hint=None):
         if abs(parsed - value) > max(TOLERANCE, Decimal("0.005") * len(out)):
             raise HkkrError(f"rows do not add up to the report's Totals {name}: rows {parsed}, report {value}.")
     return {"as_of": as_of, "client": client, "rows": out, "totals": totals, "charges": {},
+            "learned_lot_sizes": learned, "pending_lot_sizes": pending}
+
+
+def parse_hkkr_statement(content, check_lot_sizes=None):
+    """HKKR "Arbitrager Statement From D To D" -> the Carry Forward at the close of the trading day before D.
+
+    The statement lists the positions brought forward into day D (checked contract by contract against
+    Motilal's open positions at the previous close): Avg Rate is the previous close the position is carried
+    at, Close Price is D's close and Net Profit Loss = Net Value + Close Value is D's MTM of the position.
+    D's own trades are not in it, so the C/F date is the day before D (``as_of``) and the P&L starts from D's
+    net position. Like HKKR's net positions it is printed from the other side, and is flipped the same way.
+
+    Checked as printed, row by row: one side only (Buy or Sale), Buy - Sale = Net Qty, Sale Value - Buy Value
+    = Net Value = Net Qty x Avg Rate (x lot), Close Value = Net Qty x Close Price, and Net Profit = Net Value
+    + Close Value (x lot for MCX: ``check_lot_sizes``, mcx.check_lot_sizes, gives MCX rows their lot size and
+    learns a new commodity's). The rows must add up to the '** Totals' row.
+
+    Returns {statement_date, as_of, client, exchanges, rows, totals, learned_lot_sizes, pending_lot_sizes};
+    rows are in the account's terms with close_rate = the C/F price (Avg Rate)."""
+    rows = _rows(content)
+    if rows is None:
+        raise HkkrError("not an .xlsx file.")
+    if not _is_statement(rows):
+        raise HkkrError("not an HKKR Arbitrager Statement.")
+    start = None
+    for index, row in enumerate(rows[:20]):
+        if [_text(c) for c in row[:15]] == STATEMENT_HEADER[0]:
+            start = index
+            break
+    if start is None or [_text(c) for c in rows[start + 1][:15]] != STATEMENT_HEADER[1]:
+        raise HkkrError("column header (Symbol, Exchange, Strike Price, Option Type, Expiry Date, Buy Qty, Sale Qty, "
+                        "Net Qty, Buy Value, Sale Value, Net Value, Avg Rate, Close Price, Close Value, Net Profit "
+                        "Loss) not found; the statement layout may have changed.")
+    statement_date, client = _as_of(rows), _client(rows)
+    names = ("buy_qty", "sell_qty", "net_qty", "buy_value", "sell_value", "net_value", "avg_rate", "close_rate",
+             "close_value", "pl")
+    labels = ("Buy Qty", "Sale Qty", "Net Qty", "Buy Value", "Sale Value", "Net Value", "Avg Rate", "Close Price",
+              "Close Value", "Net Profit Loss")
+    out, seen, total = [], {}, None
+    for number, row in enumerate(rows[start + 2:], start=start + 3):
+        first = _text(row[0]) if row else ""
+        if first.startswith("**") and "Totals" in first:  # the report's '** Totals' (not '* Client Totals-')
+            total = row
+            break
+        exchange_code = _text(row[1]).upper() if len(row) > 1 else ""
+        if not first or first.startswith("*") or (not exchange_code and not any(row[5:15])):
+            continue
+        if exchange_code not in STATEMENT_EXCHANGES:
+            raise HkkrError(f"line {number}: unknown exchange {exchange_code!r} for {first}")
+        exchange = STATEMENT_EXCHANGES[exchange_code]
+        underlying = first.upper()
+        if not re.fullmatch(r"[A-Z0-9&-]+", underlying):
+            raise HkkrError(f"line {number}: unreadable symbol {first!r}")
+        p = {k: _num(row[5 + i] if 5 + i < len(row) else None, number, labels[i]) for i, k in enumerate(names)}
+        if p["buy_qty"] - p["sell_qty"] != p["net_qty"]:
+            raise HkkrError(f"line {number}: Buy Qty - Sale Qty does not equal Net Qty")
+        if p["buy_qty"] and p["sell_qty"]:
+            raise HkkrError(f"line {number}: both Buy and Sale on {underlying}; this statement includes the day's "
+                            "trades. Upload the statement of the positions brought forward (opening positions).")
+        if abs(p["sell_value"] - p["buy_value"] - p["net_value"]) > TOLERANCE:
+            raise HkkrError(f"line {number}: Sale Value - Buy Value does not equal Net Value")
+        if abs(p["net_qty"] * p["close_rate"] - p["close_value"]) > Decimal("1"):
+            raise HkkrError(f"line {number}: Close Value does not equal Net Qty x Close Price")
+        if p["net_qty"] and p["close_rate"] <= 0:
+            raise HkkrError(f"line {number}: open position without a Close Price")
+        option = _text(row[3]).upper()
+        if option in ("FF", "FX", "FUT", ""):
+            option = "FX"
+        elif option not in ("CE", "PE"):
+            raise HkkrError(f"line {number}: unknown Option Type {_text(row[3])!r}")
+        strike_text = _text(row[2])
+        try:
+            strike_price = Decimal(strike_text or 0)
+        except Exception as exc:
+            raise HkkrError(f"line {number}: unreadable Strike Price {strike_text!r}") from exc
+        if option == "FX":
+            if strike_price:
+                raise HkkrError(f"line {number}: future with a Strike Price")
+            strike = 0
+        else:
+            strike = _strike(format(strike_price.normalize(), "f"))
+        if exchange == "MCX":
+            instrument = "FUTCOM" if option == "FX" else "OPTFUT"
+        else:
+            index = underlying in INDEX_UNDERLYINGS
+            instrument = ("FUTIDX" if index else "FUTSTK") if option == "FX" else ("OPTIDX" if index else "OPTSTK")
+            if exchange == "NSE" and underlying in ("SENSEX", "BANKEX", "SENSEX50") or \
+                    exchange == "BSE" and underlying not in ("SENSEX", "BANKEX", "SENSEX50"):
+                raise HkkrError(f"line {number}: {underlying} on {exchange_code} is not supported (the app files "
+                                "SENSEX / BANKEX / SENSEX50 under BSE and everything else under NSE).")
+            if abs(p["net_value"] + p["close_value"] - p["pl"]) > Decimal("1"):
+                raise HkkrError(f"line {number}: Net Profit Loss does not equal Net Value + Close Value")
+            if abs(abs(p["net_value"]) - abs(p["net_qty"]) * p["avg_rate"]) > Decimal("1"):
+                raise HkkrError(f"line {number}: Net Value does not equal Net Qty x Avg Rate")
+        expiry = _expiry(row[4], number)
+        key = (exchange, underlying, expiry, str(strike), option)
+        if key in seen:
+            raise HkkrError(f"line {number}: duplicate contract (also on line {seen[key]})")
+        seen[key] = number
+        flipped = _flip(p)
+        flipped["avg_rate"] = abs(flipped["avg_rate"])
+        for field in ("buy_qty", "sell_qty", "net_qty"):
+            flipped[field] = int(flipped[field])
+        out.append({"line": number, "exchange": exchange, "instrument_name": instrument, "underlying": underlying,
+                    "expiry": expiry, "strike": strike, "option_type": option, "strike_price": strike_price,
+                    "report_exchange": exchange_code, "option_value": Decimal(0), **flipped})
+    if not out:
+        raise HkkrError("no position rows found in the statement.")
+    if total is None:
+        raise HkkrError("statement totals row ('** Totals') not found; the file may be incomplete.")
+
+    learned, pending = {}, []
+    mcx_rows = [r for r in out if r["exchange"] == "MCX"]
+    if mcx_rows:
+        if check_lot_sizes is None:
+            raise HkkrError("this is the HKKR MCX statement; upload it as the MCX C/F, not NSE / BSE.")
+        # Flipped, mtm = -Net Profit and Net Profit = Net Value + Net Qty x Close x lot (all three change sign).
+        learned, pending = check_lot_sizes(mcx_rows, "mtm", "Net Profit Loss", HkkrError)
+        for r in mcx_rows:
+            lot = r["lot_size"]
+            if lot is not None and abs(abs(r["net_value"]) - abs(r["net_qty"]) * r["avg_rate"] * lot) > \
+                    max(Decimal("1"), abs(r["net_qty"]) * lot * Decimal("0.005")):
+                raise HkkrError(f"line {r['line']}: Net Value does not equal Net Qty x Avg Rate x lot ({lot})")
+
+    printed = {k: _num(total[5 + i] if 5 + i < len(total) else None, "totals", labels[i])
+               for i, k in enumerate(names) if k in ("buy_qty", "sell_qty", "net_qty", "buy_value", "sell_value",
+                                                     "net_value", "close_value", "pl")}
+    totals = {"buy_qty": int(printed["sell_qty"]), "sell_qty": int(printed["buy_qty"]),
+              "net_qty": -int(printed["net_qty"]), "buy_value": printed["sell_value"],
+              "sell_value": printed["buy_value"], "net_value": -printed["net_value"], "mtm": -printed["pl"]}
+    for name, value in totals.items():
+        parsed = sum(r[name] for r in out)
+        if abs(parsed - value) > max(TOLERANCE, Decimal("0.005") * len(out)):
+            raise HkkrError(f"rows do not add up to the statement's Totals {name}: rows {parsed}, statement {value}.")
+
+    # As the C/F: carried at the Avg Rate (the previous close); the statement day's close and MTM kept aside.
+    for r in out:
+        r["statement_close"], r["statement_pnl"] = r["close_rate"], r["mtm"]
+        r["close_rate"], r["mtm"] = r["avg_rate"], Decimal(0)
+    as_of = (date.fromisoformat(statement_date) - timedelta(days=1)).isoformat()
+    return {"statement_date": statement_date, "as_of": as_of, "client": client,
+            "exchanges": sorted({r["exchange"] for r in out}), "rows": out, "totals": totals,
             "learned_lot_sizes": learned, "pending_lot_sizes": pending}

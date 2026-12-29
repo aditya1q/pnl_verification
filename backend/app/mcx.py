@@ -28,7 +28,7 @@ from decimal import Decimal, InvalidOperation
 from pymongo import ASCENDING, DESCENDING
 
 from .backoffice import Backoffice, ReportFilters, normalize_strike
-from .hkkr import HkkrError, hkkr_layout, parse_hkkr_mcx
+from .hkkr import HkkrError, hkkr_layout, is_hkkr_statement, parse_hkkr_mcx, parse_hkkr_statement
 from .mcx_contracts import LOT_SIZES, lot_from_bhavcopy, lot_from_rows  # noqa: F401 (LOT_SIZES re-exported)
 from .carry_forward import MONTHS, CarryForwardError, CarryForwardStore, _strike, _symbol
 from .charges import CHARGE_FIELDS, CRORE, ChargeRateStore, day_charges_for, event_charges_for  # noqa: F401 (re-exported)
@@ -667,6 +667,8 @@ class McxCarryForwardStore(CarryForwardStore):
             self.contracts.load()
         if is_net_position(content, source_file):  # the C/F date's Clientwise Net Position (as for NSE / BSE)
             return self._import_net_position(content, source_file, as_of)
+        if is_hkkr_statement(content):  # HKKR's C/F: its MCX "Arbitrager Statement"
+            return self._import_hkkr_statement(content, source_file)
         report = parse_report(content, source_file, as_of)
         positions = to_positions(report, source_file)
         for doc in positions:  # "04 DEC 2026" -> sortable "2026-12-04"
@@ -691,6 +693,29 @@ class McxCarryForwardStore(CarryForwardStore):
         position at that day's ClosRate, as the NSE / BSE C/F. Contracts expiring on the C/F date
         itself are settled that day and are not carried."""
         report = parse_net_position(content, source_file, as_of)
+        return self._store_open_rows(report, source_file, "Clientwise Net Position")
+
+    def _import_hkkr_statement(self, content, source_file):
+        """HKKR's MCX C/F (hkkr.parse_hkkr_statement): the positions brought forward into the statement day,
+        carried at the previous close (Avg Rate); the C/F date is the day before the statement day."""
+        try:
+            report = parse_hkkr_statement(content, check_lot_sizes)
+        except HkkrError as exc:
+            raise McxError(str(exc)) from exc
+        if report["exchanges"] != [EXCHANGE]:
+            raise McxError(f"this is the HKKR {' / '.join(report['exchanges'])} statement; upload it as the NSE / BSE C/F.")
+        result = self._store_open_rows(report, source_file, "HKKR Arbitrager Statement")
+        by_line = {row["line"]: row for row in report["rows"]}
+        for doc in self.collection.find({"exchange": EXCHANGE}, {"source_line": 1}):
+            row = by_line[doc["source_line"]]
+            self.collection.update_one({"_id": doc["_id"]}, {"$set": {
+                "statement_date": report["statement_date"], "statement_close": float(row["statement_close"]),
+                "statement_pnl": float(row["statement_pnl"])}})
+        result["statement_date"] = report["statement_date"]
+        result["statement_pnl"] = round(float(sum(r["statement_pnl"] for r in report["rows"])), 2)
+        return result
+
+    def _store_open_rows(self, report, source_file, fmt):
         day = report["as_of"]
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         positions, expired = [], 0
@@ -733,7 +758,7 @@ class McxCarryForwardStore(CarryForwardStore):
         return {
             "as_of": day, "date_from": day, "client": report["client"], "rows": len(report["rows"]),
             "open_positions": len(positions), "futures": futures, "options": len(positions) - futures,
-            "expired_on_cf_date": expired, "format": "Clientwise Net Position",
+            "expired_on_cf_date": expired, "format": fmt,
             "by_exchange": {EXCHANGE: len(positions)},
             "totals_verified": {k: float(v) for k, v in report["totals"].items()},
         }

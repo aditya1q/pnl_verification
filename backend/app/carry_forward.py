@@ -215,6 +215,34 @@ class CarryForwardStore:
             "totals_verified": {k: float(v) if isinstance(v, Decimal) else v for k, v in report["totals"].items()},
         }
 
+    def import_hkkr_statement(self, content, source_file=None):
+        """HKKR's C/F: its NSE or BSE "Arbitrager Statement" (.xlsx; see hkkr.parse_hkkr_statement). Replaces
+        the C/F of the statement's exchange only, so the NSE and BSE files are imported one after the other."""
+        from .hkkr import HkkrError, parse_hkkr_statement
+        try:
+            report = parse_hkkr_statement(content)
+        except HkkrError as exc:
+            raise CarryForwardError(str(exc)) from exc
+        positions = to_positions(report, source_file)
+        by_line = {row["line"]: row for row in report["rows"]}
+        for doc in positions:  # the statement day's close and MTM of the position, as HKKR printed them
+            row = by_line[doc["source_line"]]
+            doc["statement_date"] = report["statement_date"]
+            doc["statement_close"], doc["statement_pnl"] = float(row["statement_close"]), float(row["statement_pnl"])
+        exchanges = set(report["exchanges"])
+        self.replace(positions, exchanges)
+        return {
+            "as_of": report["as_of"],
+            "statement_date": report["statement_date"],
+            "client": report["client"],
+            "rows": len(report["rows"]),
+            "open_positions": len(positions),
+            "by_exchange": {ex: sum(1 for p in positions if p["exchange"] == ex) for ex in sorted(exchanges)},
+            "statement_pnl": round(sum(d["statement_pnl"] for d in positions), 2),
+            "format": "HKKR Arbitrager Statement",
+            "totals_verified": {k: float(v) if isinstance(v, Decimal) else v for k, v in report["totals"].items()},
+        }
+
     def cutoffs(self):
         """{exchange: C/F as-of date}. Trades on or before it are excluded from reports."""
         return {doc["_id"]: doc["as_of"] for doc in self.collection.aggregate([
