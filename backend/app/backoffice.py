@@ -189,11 +189,6 @@ class Backoffice:
     def __init__(self, db):
         self.db = db
         self.market_prices = db["market_prices"]
-        # One price per contract and day; without it each price upsert (a bhavcopy is thousands) scans the whole
-        # collection. Same key and name as the index the Motilal database already has, so there it is a no-op.
-        self.market_prices.create_index(
-            [(f, 1) for f in ("exchange", "symbol", "expiry", "strike", "option_type", "date")],
-            unique=True, name="uq_market_price_contract_date")
         self.carry_forward = CarryForwardStore(db)
         self.closing_rates = ClosingRateStore(db)
         self.net = self.closing_rates.net
@@ -373,7 +368,18 @@ class Backoffice:
                 base[key].append((day, close, None, "CF_CLOSE"))
 
         stored = defaultdict(list)  # contract -> [(date, ltp, source)] ascending
-        for doc in self.market_prices.find({"symbol": {"$in": sorted({c[1] for c in contracts})},
+        # Narrowed to the contracts' exchanges, series and strikes on the server (all strikes of a series
+        # are stored, a position holds a few); the exact contract is still matched below.
+        strikes = set()
+        for contract in contracts:
+            strikes.add(contract[3])
+            try:
+                strikes.add(float(contract[3]))  # matches a strike stored as int or float
+            except ValueError:
+                strikes.add(None)  # "" is a missing strike
+        for doc in self.market_prices.find({"exchange": {"$in": sorted({c[0] for c in contracts}, key=str)},
+                                            "symbol": {"$in": sorted({c[1] for c in contracts})},
+                                            "strike": {"$in": list(strikes)},
                                             "date": {"$lte": max_date}}, PRICE_FIELDS):
             key = contract_key(doc)
             if key in contracts:
@@ -700,6 +706,7 @@ class Backoffice:
             "ltp": lambda r: _sort_number(r["ltp"]),
             "unrealized_pnl": lambda r: _sort_number(r["unrealized_pnl"]),
         }
+        rows.sort(key=sort_keys["symbol"])  # equal values keep contract order: pages never repeat or skip a row
         rows.sort(key=sort_keys.get(sort, sort_keys["unrealized_pnl"]), reverse=(order != "asc"))
         return {"as_of": as_of, "total": len(rows), "rows": _json_safe(rows[skip: skip + limit]), "summary": result}
 

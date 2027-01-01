@@ -112,6 +112,7 @@ export default function NetPositionPage() {
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState(null);
   const [dataError, setDataError] = useState("");
+  const [daysError, setDaysError] = useState("");
   const [page, setPage] = useState(0);
   const [sort, setSort] = useState({ key: "line", dir: "asc" });
   const [searchText, setSearchText] = useState("");
@@ -137,14 +138,18 @@ export default function NetPositionPage() {
 
   // Imported days (NSE / BSE and MCX); open on the newest one (unless the URL named a date).
   useEffect(() => {
+    let current = true; // a newer load of the days list wins
     Promise.all([requestJson("/api/net-positions/days"), requestJson("/api/mcx/net-positions/days")])
       .then(([rows, mcxRows]) => {
+        if (!current) return;
+        setDaysError("");
         const all = [...(rows || []), ...(mcxRows || [])];
         setDays(all);
         const newest = all.reduce((latest, d) => (d.date > latest ? d.date : latest), "");
         setViewDate((current) => current || newest || today());
       })
-      .catch((err) => setDataError(err.message));
+      .catch((err) => { if (current) setDaysError(err.message); });
+    return () => { current = false; };
   }, [daysKey]);
 
   useEffect(() => {
@@ -161,7 +166,7 @@ export default function NetPositionPage() {
         setData(await requestJson(`${mcx ? "/api/mcx/net-positions" : "/api/net-positions"}?${params}`, { signal: controller.signal }));
       } catch (err) {
         if (err.name !== "AbortError") { setData(null); setDataError(err.message); }
-      } finally { setLoading(false); }
+      } finally { if (!controller.signal.aborted) setLoading(false); }
     }, 200);
     return () => { clearTimeout(timer); controller.abort(); };
   }, [exchange, mcx, viewDate, page, sort.key, sort.dir, searchText, daysKey]);
@@ -216,7 +221,7 @@ export default function NetPositionPage() {
         {mcx && <UploadDotsLegend />}
       </section>
 
-      <NetPositionTable exchange={exchange} viewDate={viewDate} data={data} loading={loading} error={dataError}
+      <NetPositionTable exchange={exchange} viewDate={viewDate} data={data} loading={loading} error={dataError || daysError}
         searching={Boolean(searchText.trim())} sort={sort} onSort={changeSort} page={page} onPage={setPage} />
 
       <UploadModal open={uploadOpen && !mcx} onClose={() => setUploadOpen(false)} onImported={handleImported} />

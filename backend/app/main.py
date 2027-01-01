@@ -1,7 +1,10 @@
+import threading
+from collections import defaultdict
 from datetime import date
 
 from bson import ObjectId
 from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -83,7 +86,7 @@ def _with_all_brokers(action, error_prefix):
     try:
         for broker in BROKERS:
             stores[broker] = MongoStore(broker_database(broker))
-            stores[broker].ping()
+            stores[broker].ensure_indexes_once()
         return jsonable_encoder(make_json_safe(action(stores)))
     except HTTPException:
         raise
@@ -157,14 +160,46 @@ def report_filters(
     )
 
 
-def _with_store(action, error_prefix):
-    store = MongoStore(broker_database())
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+# One import / rebuild at a time per broker database: two at once would interleave their delete + insert steps.
+_write_locks = defaultdict(threading.Lock)
+
+
+async def _read_upload(file):
+    """The uploaded file's bytes; refuses a file over MAX_UPLOAD_BYTES instead of reading it all into memory."""
     try:
-        store.ping()
+        chunks, size = [], 0
+        while chunk := await file.read(1024 * 1024):
+            size += len(chunk)
+            if size > MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail=f"The file is larger than {MAX_UPLOAD_BYTES // 1024 // 1024} MB; "
+                                                            "a broker report is far smaller. Check the file.")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        await file.close()
+
+
+def _with_store(action, error_prefix, write=False):
+    """``action(store)`` on the request's broker database. ``write``: an import or rebuild, serialised per
+    database. Upload endpoints call this through the thread pool, so a long import does not stop the server
+    from answering other requests."""
+    database = broker_database()
+    store = MongoStore(database)
+    try:
+        store.ensure_indexes_once()
         store.contracts.load()  # MCX lot sizes (tiny table): learned / hand-set ones from any process
+        if write:
+            with _write_locks[database]:
+                return jsonable_encoder(action(store))
         return jsonable_encoder(action(store))
     except HTTPException:
         raise
+    except (ValueError, KeyError, IndexError, ArithmeticError) as exc:
+        if write:  # a cell or value the parser could not read: the input's fault, not the server's
+            raise HTTPException(status_code=422, detail=f"{error_prefix}: a value could not be read "
+                                                        f"({type(exc).__name__}: {exc}).") from exc
+        raise HTTPException(status_code=503, detail=f"{error_prefix}: {exc}") from exc
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"{error_prefix}: {exc}") from exc
     finally:
@@ -228,18 +263,14 @@ async def carry_forward_import(file: UploadFile = File(...)):
     HKKR: its NSE or BSE "Arbitrager Statement" (.xlsx), replacing that exchange's C/F."""
     if not file.filename or not file.filename.lower().endswith((".txt", ".csv", ".prn", ".xlsx")):
         raise HTTPException(status_code=400, detail="Upload the net position report (.txt), or HKKR's statement (.xlsx).")
-    try:
-        content = await file.read()
-    finally:
-        await file.close()
-    _check_broker_file(content)
-    hkkr_statement = is_hkkr_statement(content)
+    content = await _read_upload(file)
+    await run_in_threadpool(_check_broker_file, content)
+    hkkr_statement = await run_in_threadpool(is_hkkr_statement, content)
     if current_broker() == "HKKR" and not hkkr_statement:
         raise HTTPException(status_code=422, detail="The HKKR Carry Forward is its Arbitrager Statement .xlsx "
                                                     "(e.g. 10412_nse_25112026.xlsx); this file is not one.")
 
     def action(store):
-        store.indexes()
         try:
             if hkkr_statement:
                 return store.backoffice.carry_forward.import_hkkr_statement(content, file.filename)
@@ -247,7 +278,7 @@ async def carry_forward_import(file: UploadFile = File(...)):
         except CarryForwardError as exc:
             raise HTTPException(status_code=422, detail=f"Carry Forward not imported: {exc}") from exc
 
-    return _with_store(action, "Carry Forward import failed")
+    return await run_in_threadpool(_with_store, action, "Carry Forward import failed", True)
 
 
 # --------------------------------------------------------------------------
@@ -276,17 +307,13 @@ async def mcx_carry_forward_import(file: UploadFile = File(...), as_of: date | N
     ``as_of`` is the C/F date, needed only when the file carries no date of its own."""
     if not file.filename or not file.filename.lower().endswith((".xls", ".xlsx", ".txt", ".csv", ".tsv")):
         raise HTTPException(status_code=400, detail="Upload the MCX Realised & Unrealised report (.xls).")
-    try:
-        content = await file.read()
-    finally:
-        await file.close()
-    _check_broker_file(content)
-    if current_broker() == "HKKR" and not is_hkkr_statement(content):
+    content = await _read_upload(file)
+    await run_in_threadpool(_check_broker_file, content)
+    if current_broker() == "HKKR" and not await run_in_threadpool(is_hkkr_statement, content):
         raise HTTPException(status_code=422, detail="The HKKR MCX Carry Forward is its Arbitrager Statement .xlsx "
                                                     "(e.g. mcx carry 25112026.xlsx); this file is not one.")
 
     def action(store):
-        store.indexes()
         try:
             result = store.mcx.import_report(content, file.filename, as_of.isoformat() if as_of else None)
             store.rebuild_mcx()
@@ -294,7 +321,7 @@ async def mcx_carry_forward_import(file: UploadFile = File(...), as_of: date | N
         except CarryForwardError as exc:
             raise HTTPException(status_code=422, detail=f"MCX Carry Forward not imported: {exc}") from exc
 
-    return _with_store(action, "MCX Carry Forward import failed")
+    return await run_in_threadpool(_with_store, action, "MCX Carry Forward import failed", True)
 
 
 @app.post("/api/mcx/carry-forward/cost/from-motilal")
@@ -316,7 +343,7 @@ def mcx_carry_forward_cost_from_motilal():
         store.rebuild_mcx()
         return result
 
-    return _with_store(action, "MCX C/F cost copy failed")
+    return _with_store(action, "MCX C/F cost copy failed", True)
 
 
 @app.get("/api/mcx/carry-forward/cost")
@@ -328,19 +355,15 @@ def mcx_carry_forward_cost_status():
 async def mcx_carry_forward_cost_import(file: UploadFile = File(...)):
     """The MCX R&U report of the C/F date: the broker's original cost of each C/F position, so Realised and
     Unrealised split as in the broker's R&U (the C/F quantities stay those of the imported C/F)."""
-    try:
-        content = await file.read()
-    finally:
-        await file.close()
+    content = await _read_upload(file)
 
     def action(store):
-        store.indexes()
         try:
             return store.mcx_cf_costs.import_report(content, file.filename)
         except CarryForwardError as exc:
             raise HTTPException(status_code=422, detail=f"MCX C/F cost not imported: {exc}") from exc
 
-    return _with_store(action, "MCX C/F cost import failed")
+    return await run_in_threadpool(_with_store, action, "MCX C/F cost import failed", True)
 
 
 @app.get("/api/mcx/net-positions/days")
@@ -369,14 +392,10 @@ async def mcx_net_position_import(file: UploadFile = File(...), as_of: date | No
     """Import one day's MCX Clientwise Net Position (replaces that day) and rebuild the engine input."""
     if not file.filename or not file.filename.lower().endswith((".xls", ".xlsx", ".txt", ".csv", ".tsv")):
         raise HTTPException(status_code=400, detail="Upload the day's MCX net position (.txt, .xls, .xlsx or .csv).")
-    try:
-        content = await file.read()
-    finally:
-        await file.close()
-    _check_broker_file(content)
+    content = await _read_upload(file)
+    await run_in_threadpool(_check_broker_file, content)
 
     def action(store):
-        store.indexes()
         try:
             result = store.mcx_daily.import_report(content, file.filename, as_of.isoformat() if as_of else None)
             store.rebuild_mcx()
@@ -384,7 +403,7 @@ async def mcx_net_position_import(file: UploadFile = File(...), as_of: date | No
         except CarryForwardError as exc:
             raise HTTPException(status_code=422, detail=f"MCX net position not imported: {exc}") from exc
 
-    return _with_store(action, "MCX net position import failed")
+    return await run_in_threadpool(_with_store, action, "MCX net position import failed", True)
 
 
 @app.get("/api/mcx/ru-closes")
@@ -398,13 +417,9 @@ async def mcx_ru_close_import(file: UploadFile = File(...), as_of: date | None =
     and a check of the app's open quantities against the broker's."""
     if not file.filename or not file.filename.lower().endswith((".xls", ".xlsx", ".txt", ".csv", ".tsv")):
         raise HTTPException(status_code=400, detail="Upload the day's MCX Realised & Unrealised report (.xls or .csv).")
-    try:
-        content = await file.read()
-    finally:
-        await file.close()
+    content = await _read_upload(file)
 
     def action(store):
-        store.indexes()
         try:
             result = store.mcx_ru.import_report(content, file.filename, as_of.isoformat() if as_of else None)
             store.rebuild_mcx()
@@ -413,7 +428,7 @@ async def mcx_ru_close_import(file: UploadFile = File(...), as_of: date | None =
         except CarryForwardError as exc:
             raise HTTPException(status_code=422, detail=f"MCX R&U report not imported: {exc}") from exc
 
-    return _with_store(action, "MCX R&U import failed")
+    return await run_in_threadpool(_with_store, action, "MCX R&U import failed", True)
 
 
 # MCX P&L by the NSE / BSE engine (broker method, day-lots FIFO, expiry settlement).
@@ -479,13 +494,9 @@ def mcx_bhavcopy_status():
 async def mcx_bhavcopy_upload(file: UploadFile = File(...)):
     """Upload the MCX bhavcopy (.csv from mcxindia.com) of a day: the Close of every contract that day
     (closing prices of the open positions) and the settlement prices of contracts expiring that day."""
-    try:
-        content = await file.read()
-    finally:
-        await file.close()
+    content = await _read_upload(file)
 
     def action(store):
-        store.indexes()
         try:
             result = store.mcx_settlements.import_bhavcopy(content, file.filename)
             store.rebuild_mcx()
@@ -493,7 +504,7 @@ async def mcx_bhavcopy_upload(file: UploadFile = File(...)):
         except CarryForwardError as exc:
             raise HTTPException(status_code=422, detail=f"MCX bhavcopy not imported: {exc}") from exc
 
-    return _with_store(action, "MCX bhavcopy import failed")
+    return await run_in_threadpool(_with_store, action, "MCX bhavcopy import failed", True)
 
 
 @app.get("/api/mcx/devolvements")
@@ -505,13 +516,9 @@ def mcx_devolvements():
 async def mcx_devolve_trade_file(file: UploadFile = File(...)):
     """Upload an option expiry day's MCX trade-wise file (MCX_B-117_DDMMYYYY.csv): the ITM options open at
     expiry (that day's net position minus the exchange trades) devolve into the underlying futures."""
-    try:
-        content = await file.read()
-    finally:
-        await file.close()
+    content = await _read_upload(file)
 
     def action(store):
-        store.indexes()
         try:
             store.rebuild_mcx()  # futures closes of the day, broker first
             result = store.mcx_devolve.import_trade_file(content, file.filename, store.mcx_futures_close)
@@ -520,7 +527,7 @@ async def mcx_devolve_trade_file(file: UploadFile = File(...)):
         except CarryForwardError as exc:
             raise HTTPException(status_code=422, detail=f"MCX trade file not imported: {exc}") from exc
 
-    return _with_store(action, "MCX trade file import failed")
+    return await run_in_threadpool(_with_store, action, "MCX trade file import failed", True)
 
 
 class McxPositionEvent(BaseModel):
@@ -539,7 +546,6 @@ def mcx_position_event(body: McxPositionEvent):
     """Futures lots bought / sold at the day's futures close by an event the daily net position does not
     show: ITM option devolvement or an MCX delivery allocation. Zero lots delete the entry."""
     def action(store):
-        store.indexes()
         try:
             buy, sell = (max(body.lots, 0), max(-body.lots, 0)) if body.lots is not None else (body.buy_lots, body.sell_lots)
             result = store.mcx_devolve.set_entry(body.date.isoformat(), body.underlying, buy, sell, body.kind.upper(),
@@ -549,7 +555,7 @@ def mcx_position_event(body: McxPositionEvent):
         except CarryForwardError as exc:
             raise HTTPException(status_code=422, detail=f"MCX position event not saved: {exc}") from exc
 
-    return _with_store(action, "MCX position event failed")
+    return _with_store(action, "MCX position event failed", True)
 
 
 class McxLotSize(BaseModel):
@@ -575,7 +581,7 @@ def mcx_set_lot_size(body: McxLotSize):
         store.rebuild_mcx()
         return make_json_safe(result)
 
-    return _with_store(action, "MCX lot size failed")
+    return _with_store(action, "MCX lot size failed", True)
 
 
 class McxFinalPrice(BaseModel):
@@ -598,7 +604,7 @@ def mcx_final_price(body: McxFinalPrice):
         except CarryForwardError as exc:
             raise HTTPException(status_code=422, detail=f"MCX final price not saved: {exc}") from exc
 
-    return _with_store(action, "MCX final price failed")
+    return _with_store(action, "MCX final price failed", True)
 
 
 class McxChargeRates(BaseModel):
@@ -618,7 +624,7 @@ def mcx_set_charge_rates(body: McxChargeRates):
         except CarryForwardError as exc:
             raise HTTPException(status_code=422, detail=f"MCX charge rates not saved: {exc}") from exc
 
-    return _with_store(action, "MCX charge rates failed")
+    return _with_store(action, "MCX charge rates failed", True)
 
 
 @app.get("/api/backoffice/charge-rates")
@@ -635,7 +641,7 @@ def set_charge_rates(body: McxChargeRates):
         except CarryForwardError as exc:
             raise HTTPException(status_code=422, detail=f"Charge rates not saved: {exc}") from exc
 
-    return _with_store(action, "Charge rates failed")
+    return _with_store(action, "Charge rates failed", True)
 
 
 @app.get("/api/backoffice/opening-pnl")
@@ -649,10 +655,7 @@ async def opening_pnl_import(file: UploadFile = File(...)):
     """Import the broker's P&L report as on the C/F date (realised / unrealised at original cost)."""
     if not file.filename or not file.filename.lower().endswith((".csv", ".xls")):
         raise HTTPException(status_code=400, detail="Upload the broker's P&L report (.csv or .XLS), e.g. MOP117_30-10-2026.csv.")
-    try:
-        content = await file.read()
-    finally:
-        await file.close()
+    content = await _read_upload(file)
 
     def action(store):
         try:
@@ -660,7 +663,7 @@ async def opening_pnl_import(file: UploadFile = File(...)):
         except OpeningPnlError as exc:
             raise HTTPException(status_code=422, detail=f"P&L report not imported: {exc}") from exc
 
-    return _with_store(action, "P&L report import failed")
+    return await run_in_threadpool(_with_store, action, "P&L report import failed", True)
 
 
 @app.get("/api/bhavcopy")
@@ -672,26 +675,21 @@ def bhavcopy_status():
 def bhavcopy_fetch(trade_date: date = Query(...)):
     """Download the NSE and BSE F&O bhavcopy of a day: closing rates and expiry settlement prices."""
     def action(store):
-        store.indexes()
         return make_json_safe(store.backoffice.bhavcopy.fetch(trade_date.isoformat()))
-    return _with_store(action, "Bhavcopy download failed")
+    return _with_store(action, "Bhavcopy download failed", True)
 
 
 @app.post("/api/bhavcopy")
 async def bhavcopy_upload(file: UploadFile = File(...), exchange: str | None = Query(None, max_length=3)):
     """Upload a UDiFF F&O bhavcopy (.csv or .zip) when it cannot be downloaded."""
-    try:
-        content = await file.read()
-    finally:
-        await file.close()
+    content = await _read_upload(file)
 
     def action(store):
-        store.indexes()
         try:
             return make_json_safe(store.backoffice.bhavcopy.import_file(content, file.filename, exchange))
         except BhavcopyError as exc:
             raise HTTPException(status_code=422, detail=f"Bhavcopy not imported: {exc}") from exc
-    return _with_store(action, "Bhavcopy import failed")
+    return await run_in_threadpool(_with_store, action, "Bhavcopy import failed", True)
 
 
 @app.post("/api/backoffice/broker-pnl")
@@ -700,10 +698,7 @@ async def broker_pnl_calibrate(file: UploadFile = File(...)):
     corrects the cost of the pre-C/F lots closed that day so realised matches the broker."""
     if not file.filename or not file.filename.lower().endswith((".xls", ".csv")):
         raise HTTPException(status_code=400, detail="Upload the broker P&L report (.XLS or .csv), e.g. MOP117_04-11-2026.XLS.")
-    try:
-        content = await file.read()
-    finally:
-        await file.close()
+    content = await _read_upload(file)
 
     def action(store):
         from .calibration import Calibrator
@@ -712,7 +707,7 @@ async def broker_pnl_calibrate(file: UploadFile = File(...)):
         except OpeningPnlError as exc:
             raise HTTPException(status_code=422, detail=f"Broker P&L not applied: {exc}") from exc
 
-    return _with_store(action, "Broker P&L calibration failed")
+    return await run_in_threadpool(_with_store, action, "Broker P&L calibration failed", True)
 
 
 @app.get("/api/net-positions")
@@ -757,14 +752,10 @@ async def closing_rates_import(file: UploadFile = File(...)):
     """Import the broker's daily net position report (one day): the P&L input and its Close Rates."""
     if not file.filename or not file.filename.lower().endswith((".xls", ".xlsx", ".csv", ".txt", ".prn")):
         raise HTTPException(status_code=400, detail="Upload the broker's daily net position report (.xls, .xlsx, .csv or .txt).")
-    try:
-        content = await file.read()
-    finally:
-        await file.close()
-    _check_broker_file(content)
+    content = await _read_upload(file)
+    await run_in_threadpool(_check_broker_file, content)
 
     def action(store):
-        store.indexes()
         try:
             result = store.backoffice.closing_rates.import_report(content, file.filename)
         except ClosingRateError as exc:
@@ -776,7 +767,7 @@ async def closing_rates_import(file: UploadFile = File(...)):
             result["bhavcopy"] = {"date": result["date"], "imported": [], "errors": {"ALL": str(exc)}}
         return result
 
-    return _with_store(action, "Net position import failed")
+    return await run_in_threadpool(_with_store, action, "Net position import failed", True)
 
 
 @app.get("/api/backoffice/positions")
@@ -823,10 +814,10 @@ def _ltp_args(body: LtpKey):
 def backoffice_set_ltp(body: LtpUpdate):
     """Store a manual LTP for one contract and date (overrides the Close Rate)."""
     args = _ltp_args(body)
-    return _with_store(lambda store: store.backoffice.set_ltp(*args, body.ltp), "Unable to save LTP")
+    return _with_store(lambda store: store.backoffice.set_ltp(*args, body.ltp), "Unable to save LTP", True)
 
 
 @app.delete("/api/backoffice/ltp")
 def backoffice_clear_ltp(body: LtpKey):
     args = _ltp_args(body)
-    return _with_store(lambda store: store.backoffice.clear_ltp(*args), "Unable to clear LTP")
+    return _with_store(lambda store: store.backoffice.clear_ltp(*args), "Unable to clear LTP", True)

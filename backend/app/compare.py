@@ -102,7 +102,7 @@ def compare_mismatches(stores, exchange):
             rows = backoffice.daily(ReportFilters(exchange=exchange, date_from=min(days), date_to=max(days)),
                                     limit=100000)["rows"]
             pnl[broker] = {r["date"]: r for r in rows}
-        except Exception:  # e.g. no C/F for this broker: its P&L can't match
+        except ValueError:  # e.g. no C/F for this broker: its P&L can't match (a database error is not a mismatch)
             pnl[broker] = None
     out = {}
     first, second = list(BROKERS)

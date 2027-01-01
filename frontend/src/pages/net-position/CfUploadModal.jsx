@@ -53,7 +53,7 @@ export default function CfUploadModal({ open, mcx, onClose, onImported }) {
               className={cn("flex cursor-pointer items-center gap-3 rounded-lg border border-dashed p-4 transition-colors hover:bg-accent",
                 file ? "border-primary/40 bg-accent" : "bg-muted/40")}>
               <input id="cf-file" type="file" accept=".xlsx" className="sr-only"
-                onChange={(event) => { setFile(event.target.files?.[0] || null); setResult(null); }} />
+                onChange={(event) => { const picked = event.target.files?.[0] || null; event.target.value = ""; setFile(picked); setResult(null); }} />
               <span className="grid size-9 shrink-0 place-items-center rounded-md bg-primary/10 text-primary"><FileUp className="size-5" /></span>
               <span className="flex min-w-0 flex-col">
                 <span className="truncate text-sm font-medium">{file ? file.name : "Choose statement file"}</span>

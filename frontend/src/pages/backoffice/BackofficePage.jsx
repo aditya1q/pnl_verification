@@ -51,8 +51,15 @@ export default function BackofficePage() {
   const [ratesOpen, setRatesOpen] = useState(false);
   const [lotsOpen, setLotsOpen] = useState(false);
 
-  const filterKey = filterParams(filters).toString();
-  const mcx = filters.exchange === "MCX";
+  // The filters the data is loaded for: the typed ones, once they have stopped changing for a moment
+  // (typing a date passes through several valid dates, each of which would start its own requests).
+  const [query, setQuery] = useState(filters);
+  useEffect(() => {
+    const timer = setTimeout(() => setQuery(filters), 250);
+    return () => clearTimeout(timer);
+  }, [filters]);
+  const filterKey = filterParams(query).toString();
+  const mcx = query.exchange === "MCX";
   const api = mcx ? "/api/mcx/backoffice" : "/api/backoffice"; // MCX: same engine, its own C/F and net positions
 
   // Keep the URL in step with the filters (exchange, dates, symbol, instrument).
@@ -62,15 +69,15 @@ export default function BackofficePage() {
   const refresh = useCallback(() => setRefreshKey((value) => value + 1), []);
 
   const options = useRemote(
-    (signal) => requestJson(`${api}/options?${new URLSearchParams(filters.exchange && !mcx ? { exchange: filters.exchange } : {})}`, { signal }),
-    [filters.exchange, refreshKey],
+    (signal) => requestJson(`${api}/options?${new URLSearchParams(query.exchange && !mcx ? { exchange: query.exchange } : {})}`, { signal }),
+    [query.exchange, refreshKey],
   );
   const summary = useRemote(
     (signal) => requestJson(`${api}/summary?${filterKey}`, { signal }),
     [filterKey, refreshKey],
   );
-  const daily = useReport(`${api}/daily`, mainTab === "daily", filters, dailySort, dailyPage, refreshKey);
-  const monthly = useReport(`${api}/monthly`, mainTab === "monthly", filters, monthSort, monthPage, refreshKey);
+  const daily = useReport(`${api}/daily`, mainTab === "daily", query, dailySort, dailyPage, refreshKey);
+  const monthly = useReport(`${api}/monthly`, mainTab === "monthly", query, monthSort, monthPage, refreshKey);
 
   const updateFilter = useCallback((name, value) => {
     setFilters((prev) => applyFilter(prev, name, value));
@@ -79,7 +86,7 @@ export default function BackofficePage() {
   }, []);
   const resetFilters = () => { setFilters(EMPTY_FILTERS); setDailyPage(0); setMonthPage(0); };
 
-  const positionsAsOf = filters.date || filters.to || "";
+  const positionsAsOf = query.date || query.to || "";
 
   return (
     <section className="flex flex-col gap-3 sm:min-h-0 sm:flex-1 sm:overflow-hidden" aria-label="Backoffice P&L">
@@ -107,9 +114,9 @@ export default function BackofficePage() {
           </Button>
         </div>
         {mainTab === "positions" && mcx ? (
-          <McxPositionsTable key={`${filterKey}|${positionsAsOf}`} filters={filters} asOf={positionsAsOf} refreshKey={refreshKey} />
+          <McxPositionsTable key={`${filterKey}|${positionsAsOf}`} filters={query} asOf={positionsAsOf} refreshKey={refreshKey} />
         ) : mainTab === "positions" ? (
-          <PositionsTable key={`${filterKey}|${positionsAsOf}`} filters={filters} asOf={positionsAsOf} refreshKey={refreshKey} onChanged={refresh} />
+          <PositionsTable key={`${filterKey}|${positionsAsOf}`} filters={query} asOf={positionsAsOf} refreshKey={refreshKey} onChanged={refresh} />
         ) : mainTab === "monthly" ? (
           <MonthlyTable monthly={monthly} summary={summary.data} sort={monthSort} setSort={setMonthSort} page={monthPage} setPage={setMonthPage} />
         ) : (

@@ -183,7 +183,8 @@ class BhavcopyStore:
         """{(exchange, symbol, expiry, strike, option_type): (date, price)} for expiry days."""
         query = {"date": {"$lte": upto}} if upto else {}
         return {(d["exchange"], d["symbol"], d["expiry"], str(d["strike"]), d["option_type"]): (d["date"], d["price"])
-                for d in self.settlements.find(query)}
+                for d in self.settlements.find(query, {"_id": 0, "exchange": 1, "symbol": 1, "expiry": 1, "strike": 1,
+                                                       "option_type": 1, "date": 1, "price": 1})}
 
     def status(self):
         return list(self.files.find({}, {"_id": 0}).sort([("date", -1), ("exchange", 1)]))

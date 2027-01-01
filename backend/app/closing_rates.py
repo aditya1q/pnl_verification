@@ -27,7 +27,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
-from pymongo import ASCENDING
+from pymongo import ASCENDING, ReplaceOne, UpdateOne
 
 from .carry_forward import (MONTHS, CarryForwardError, CarryForwardStore, _strike, _symbol, exchange_for,
                             parse_net_position)
@@ -258,7 +258,7 @@ class ClosingRateStore:
                 gaps[exchange] = missing
 
         now = datetime.now(timezone.utc).replace(tzinfo=None)
-        docs = []
+        docs, price_ops = [], []
         for exchange, rows in by_exchange.items():
             for row in rows:
                 identity = {
@@ -286,12 +286,17 @@ class ClosingRateStore:
                     "source_file": filename, "source_line": row.get("line"), "imported_at": now,
                 })
                 if row["close_rate"] > 0:
-                    self.prices.update_one({**identity, "date": day}, {"$set": {
+                    price_ops.append(UpdateOne({**identity, "date": day}, {"$set": {
                         "ltp": float(row["close_rate"]), "source": SOURCE, "source_file": filename, "updated_at": now,
-                    }}, upsert=True)
-        self.net.delete_many({"trade_date": day, "exchange": {"$in": sorted(by_exchange)}})
+                    }}, upsert=True))
+        # One batch each. The day's rows are replaced in place and the rows no longer in the report removed
+        # afterwards, so a failure part-way never leaves the day empty.
         if docs:
-            self.net.insert_many(docs, ordered=True)
+            self.net.bulk_write([ReplaceOne({"_id": doc["_id"]}, doc, upsert=True) for doc in docs], ordered=False)
+        self.net.delete_many({"trade_date": day, "exchange": {"$in": sorted(by_exchange)},
+                              "_id": {"$nin": [doc["_id"] for doc in docs]}})
+        if price_ops:
+            self.prices.bulk_write(price_ops, ordered=False)
 
         totals = {ex: {field: _number(sum(Decimal(r[field]) for r in rows))
                        for field in ("buy_qty", "sell_qty", "buy_value", "sell_value")}

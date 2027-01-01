@@ -55,6 +55,8 @@ def parse_rows(path):
             doc = {field: _value(kind, row[index]) for index, (field, kind) in COLUMNS.items()}
             if doc["instrument_type"] not in ("FUO", "COF") or doc["side"] not in ("B", "S"):
                 raise TradebookError(f"{name} line {line}: not an MCX trade row")
+            if doc["lots"] is None or doc["price"] is None:
+                raise TradebookError(f"{name} line {line}: lots or price is blank")
             doc["value"] = doc["lots"] * doc["price"]  # per unit of quotation; x lot size for rupees
             doc["source_file"] = name
             doc["source_line"] = line
@@ -75,12 +77,15 @@ def load_file(db, path):
             collection.insert_many(batch, ordered=False)
             batch.clear()
 
-    for doc in parse_rows(path):
+    for doc in parse_rows(path):  # first pass: the whole file is valid and of one day, before anything is deleted
         if day is None:
             day = doc["trade_date"]
-            collection.delete_many({"trade_date": day})
         elif doc["trade_date"] != day:
             raise TradebookError(f"{Path(path).name}: more than one trade date ({day}, {doc['trade_date']})")
+    if day is None:
+        raise TradebookError(f"{Path(path).name}: no trades")
+    collection.delete_many({"trade_date": day})
+    for doc in parse_rows(path):
         key = f"{day}|{doc['trade_id']}|{doc['side']}"
         if key in seen:  # the same trade id twice: keep both, tell them apart by line
             key = f"{key}|{doc['source_line']}"

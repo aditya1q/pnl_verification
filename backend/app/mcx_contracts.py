@@ -95,8 +95,10 @@ class McxContractMaster:
         table = dict(SEED_LOT_SIZES)
         for doc in self.collection.find({}, {"lot_size": 1}):
             table[doc["_id"]] = _clean(doc["lot_size"])
-        LOT_SIZES.clear()
+        # Never empty in between: another request's thread may be reading the table right now.
         LOT_SIZES.update(table)
+        for stale in [key for key in LOT_SIZES if key not in table]:
+            LOT_SIZES.pop(stale, None)
         return LOT_SIZES
 
     def learn(self, found, source, source_file=None):

@@ -35,7 +35,7 @@ export default function LotSizesModal({ open, onClose, onSaved }) {
   async function save(event) {
     event.preventDefault();
     const value = Number(lot);
-    if (!underlying.trim() || !Number.isFinite(value) || value < 0) { setError("Give the commodity and a lot size (0 removes a hand-set one)."); return; }
+    if (!underlying.trim() || String(lot).trim() === "" || !Number.isFinite(value) || value < 0) { setError("Give the commodity and a lot size (0 removes a hand-set one)."); return; }
     setBusy(true); setError("");
     try {
       await postJson("/api/mcx/lot-sizes", { underlying: underlying.trim().toUpperCase(), lot_size: value });

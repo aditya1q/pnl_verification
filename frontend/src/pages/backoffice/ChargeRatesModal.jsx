@@ -39,6 +39,7 @@ export default function ChargeRatesModal({ mcx, open, onClose, onSaved }) {
   async function handleSubmit(event) {
     event.preventDefault();
     const values = Object.fromEntries(Object.entries(rates).map(([k, v]) => [k, Number(v)]));
+    if (Object.values(rates).some((v) => String(v).trim() === "")) { setError("Fill in every rate (0 for none)."); return; }
     if (Object.values(values).some((v) => !Number.isFinite(v) || v < 0)) { setError("Rates must be zero or more."); return; }
     setBusy(true); setError("");
     try {

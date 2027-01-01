@@ -56,13 +56,18 @@ async function readJson(response) {
   return data;
 }
 
+// The backend refused the session (as opposed to a network error or a restart, which say nothing about it).
+function isRejected(err) {
+  return err?.status === 401 || err?.status === 403;
+}
+
 // New access token from the refresh cookie. Concurrent callers share one request.
 export function refreshSession() {
   if (!refreshing) {
     refreshing = fetch("/api/auth/refresh", { method: "POST", credentials: "same-origin" })
       .then(readJson)
       .then((data) => { setAccessToken(data.access_token); return data; })
-      .catch((err) => { setAccessToken(null); throw err; })
+      .catch((err) => { if (isRejected(err)) setAccessToken(null); throw err; })
       .finally(() => { refreshing = null; });
   }
   return refreshing;
@@ -77,7 +82,8 @@ export async function requestJson(url, options = {}, retry = true) {
   if (response.status === 401 && retry && !url.startsWith("/api/auth/")) {
     try {
       await refreshSession();
-    } catch {
+    } catch (err) {
+      if (!isRejected(err)) throw new Error("The server could not be reached. Try again in a moment.");
       sessionEndedListeners.forEach((listener) => listener());
       throw new Error("Your session has ended. Sign in again.");
     }
@@ -87,7 +93,11 @@ export async function requestJson(url, options = {}, retry = true) {
 }
 
 // POST one file as multipart form data.
+export const MAX_UPLOAD_MB = 50; // same limit as the backend
 export function uploadFile(url, file) {
+  if (file.size > MAX_UPLOAD_MB * 1024 * 1024) {
+    return Promise.reject(new Error(`${file.name} is larger than ${MAX_UPLOAD_MB} MB; a broker report is far smaller. Check the file.`));
+  }
   const body = new FormData();
   body.append("file", file);
   return requestJson(url, { method: "POST", body });

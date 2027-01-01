@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useState } from "react";
 import { Search } from "lucide-react";
 import { requestJson } from "@/api/client";
 import DataTable, { cellClass, headClass, TableSkeleton } from "@/components/common/DataTable";
@@ -78,16 +78,18 @@ function CompareDateStrip({ year, month, viewDate, days, mismatches, onPick }) {
         const selected = viewDate === value;
         const brokers = days.get(value) || [];
         const both = brokers.length === BROKERS.length;
-        const differs = both ? mismatches[value] : null;
+        const checked = both && mismatches !== null; // null: the match check has not answered yet
+        const differs = checked ? mismatches[value] : null;
         const title = brokers.length === 0 ? "No net position at either broker"
           : [...BROKERS.map((b) => `${b.label}: ${brokers.includes(b.value) ? "net position uploaded" : "missing"}`),
-            ...(differs ? [`Not matched: ${differs.join(", ")}`] : both ? ["Every value matches"] : [])].join("\n");
+            ...(differs ? [`Not matched: ${differs.join(", ")}`] : checked ? ["Every value matches"] : both ? ["Checking the values…"] : [])].join("\n");
         return (
           <button key={value} type="button" onClick={() => onPick(value)} aria-pressed={selected} title={title}
             className={cn(
               "relative h-8 cursor-pointer rounded-md border text-xs tabular-nums transition-colors",
               selected ? cn("border-primary bg-primary font-semibold text-primary-foreground shadow-sm", differs && "ring-2 ring-red-500 ring-offset-1")
                 : differs ? "border-red-600 bg-red-500 font-semibold text-white hover:bg-red-600 dark:border-red-700 dark:bg-red-700 dark:hover:bg-red-600"
+                : both && !checked ? "border-border bg-muted font-semibold text-foreground hover:bg-accent"
                 : both ? "border-emerald-200 bg-emerald-50 font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-950"
                   : brokers.length ? "border-amber-200 bg-amber-50 font-semibold text-amber-800 hover:bg-amber-100 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-300 dark:hover:bg-amber-950"
                     : "bg-card text-muted-foreground hover:bg-accent hover:text-accent-foreground",
@@ -229,7 +231,8 @@ export default function ComparePage() {
   const [pnlError, setPnlError] = useState("");
   const [status, setStatus] = useState("ALL");
   const [searchText, setSearchText] = useState("");
-  const [mismatches, setMismatches] = useState({});
+  const [mismatches, setMismatches] = useState(null);
+  const [daysError, setDaysError] = useState("");
 
   const shownDate = viewDate || today();
   const selected = new Date(`${shownDate}T00:00:00`);
@@ -247,15 +250,15 @@ export default function ComparePage() {
         const newest = (rows || []).reduce((latest, d) => (d.date > latest ? d.date : latest), "");
         setViewDate((current) => current || newest || today());
       })
-      .catch((err) => setError(err.message));
+      .catch((err) => setDaysError(err.message));
   }, []);
 
   useEffect(() => {
     const controller = new AbortController();
-    setMismatches({});
+    setMismatches(null);
     requestJson(`/api/compare/mismatches?exchange=${exchange}`, { signal: controller.signal })
-      .then((data) => setMismatches(data || {}))
-      .catch(() => {});
+      .then((data) => { setMismatches(data || {}); setDaysError(""); })
+      .catch((err) => { if (err.name !== "AbortError") setDaysError(`The match check of the dates failed: ${err.message}`); });
     return () => controller.abort();
   }, [exchange]);
 
@@ -267,12 +270,12 @@ export default function ComparePage() {
     requestJson(`/api/compare/net-positions?${params}`, { signal: controller.signal })
       .then(setPositions)
       .catch((err) => { if (err.name !== "AbortError") { setPositions(null); setError(err.message); } })
-      .finally(() => setLoading(false));
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     setPnlLoading(true); setPnlError("");
     requestJson(`/api/compare/pnl?${params}`, { signal: controller.signal })
       .then(setPnl)
       .catch((err) => { if (err.name !== "AbortError") { setPnl(null); setPnlError(err.message); } })
-      .finally(() => setPnlLoading(false));
+      .finally(() => { if (!controller.signal.aborted) setPnlLoading(false); });
     return () => controller.abort();
   }, [exchange, viewDate]);
 
@@ -291,9 +294,22 @@ export default function ComparePage() {
     { value: "ALL", label: `All ${total}` },
     ...Object.entries(STATUS).map(([value, s]) => ({ value, label: `${s.label} ${counts[value] || 0}` })),
   ];
-  const search = searchText.trim().toLowerCase();
-  const rows = (positions?.rows || []).filter((row) => (status === "ALL" || row.status === status)
-    && (!search || [row.symbol, row.underlying, row.expiry, row.option_type, String(row.strike)].some((v) => String(v || "").toLowerCase().includes(search))));
+  // The table is hundreds of rows of paired cells: built only when its rows, filter or search change (not on
+  // every loading flag), and the search is deferred so typing stays responsive.
+  const search = useDeferredValue(searchText).trim().toLowerCase();
+  const rows = useMemo(() => (positions?.rows || []).filter((row) => (status === "ALL" || row.status === status)
+    && (!search || [row.symbol, row.underlying, row.expiry, row.option_type, String(row.strike)].some((v) => String(v || "").toLowerCase().includes(search)))),
+  [positions, status, search]);
+  const tableRows = useMemo(() => rows.map((row) => (
+    <TableRow key={`${row.exchange}|${row.symbol}|${row.expiry}|${row.strike}|${row.option_type}`}>
+      <TableCell className={cellClass()}><span className="font-semibold">{row.underlying}</span> <span className="text-muted-foreground">{row.symbol}</span></TableCell>
+      <TableCell className={cellClass()}>{row.expiry}</TableCell>
+      <TableCell className={cellClass({ num: true })}>{row.option_type === "FX" ? "—" : quantity(row.strike)}</TableCell>
+      <TableCell className={cellClass()}><OptionBadge type={row.option_type} /></TableCell>
+      <TableCell className={cellClass()}><ToneBadge tone={STATUS[row.status]?.tone}>{STATUS[row.status]?.label || row.status}</ToneBadge></TableCell>
+      {FIELDS.map((f) => <PairCell key={f.key} row={row} field={f} />)}
+    </TableRow>
+  )), [rows]);
 
   const header = [
     <TableHead key="contract" className={headClass()}>Contract</TableHead>,
@@ -329,7 +345,7 @@ export default function ComparePage() {
         <Legend />
       </section>
 
-      <ErrorMessage>{error}</ErrorMessage>
+      <ErrorMessage>{error || daysError}</ErrorMessage>
       {positions && total > 0 && (
         <div className="grid shrink-0 gap-3 lg:grid-cols-2">
           <TotalsCard data={positions} loading={loading} />
@@ -344,16 +360,7 @@ export default function ComparePage() {
         </div>
         {rows.length > 0 ? (
           <DataTable header={header} loading={loading}>
-            {rows.map((row) => (
-              <TableRow key={`${row.exchange}|${row.symbol}|${row.expiry}|${row.strike}|${row.option_type}`}>
-                <TableCell className={cellClass()}><span className="font-semibold">{row.underlying}</span> <span className="text-muted-foreground">{row.symbol}</span></TableCell>
-                <TableCell className={cellClass()}>{row.expiry}</TableCell>
-                <TableCell className={cellClass({ num: true })}>{row.option_type === "FX" ? "—" : quantity(row.strike)}</TableCell>
-                <TableCell className={cellClass()}><OptionBadge type={row.option_type} /></TableCell>
-                <TableCell className={cellClass()}><ToneBadge tone={STATUS[row.status]?.tone}>{STATUS[row.status]?.label || row.status}</ToneBadge></TableCell>
-                {FIELDS.map((f) => <PairCell key={f.key} row={row} field={f} />)}
-              </TableRow>
-            ))}
+            {tableRows}
           </DataTable>
         ) : loading ? (
           <TableSkeleton header={header} columns={header.length} />

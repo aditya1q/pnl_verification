@@ -49,7 +49,7 @@ export function McxUploadModal({ open, onClose, onImported }) {
               className={cn("flex cursor-pointer items-center gap-3 rounded-lg border border-dashed p-4 transition-colors hover:bg-accent",
                 file ? "border-primary/40 bg-accent" : "bg-muted/40")}>
               <input id="mcx-file" type="file" accept=".xls,.xlsx,.txt,.csv,.tsv" className="sr-only"
-                onChange={(event) => setFile(event.target.files?.[0] || null)} />
+                onChange={(event) => { const picked = event.target.files?.[0] || null; event.target.value = ""; setFile(picked); }} />
               <span className="grid size-9 shrink-0 place-items-center rounded-md bg-primary/10 text-primary"><FileUp className="size-5" /></span>
               <span className="flex min-w-0 flex-col">
                 <span className="truncate text-sm font-medium">{file ? file.name : "Choose MCX net position"}</span>
@@ -147,7 +147,7 @@ function McxFilesModal({ open, onClose, onImported, url, id, title, description,
               className={cn("flex cursor-pointer items-center gap-3 rounded-lg border border-dashed p-4 transition-colors hover:bg-accent",
                 files.length ? "border-primary/40 bg-accent" : "bg-muted/40")}>
               <input id={id} type="file" multiple accept=".csv,.txt,.xls,.xlsx" className="sr-only"
-                onChange={(event) => setFiles(Array.from(event.target.files || []))} />
+                onChange={(event) => { const picked = Array.from(event.target.files || []); event.target.value = ""; setFiles(picked); }} />
               <span className="grid size-9 shrink-0 place-items-center rounded-md bg-primary/10 text-primary"><FileUp className="size-5" /></span>
               <span className="flex min-w-0 flex-col">
                 <span className="truncate text-sm font-medium">{files.length ? (files.length === 1 ? files[0].name : `${files.length} files`) : choose}</span>

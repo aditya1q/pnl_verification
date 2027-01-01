@@ -22,6 +22,7 @@ per exchange: see ``parse_hkkr_statement``.
 
 from __future__ import annotations
 
+import functools
 import io
 import re
 from datetime import date, timedelta
@@ -50,13 +51,21 @@ def _rows(content):
     """The first sheet as lists of cell values, or None if this is not an .xlsx file."""
     if not isinstance(content, (bytes, bytearray)) or content[:2] != b"PK":
         return None
+    rows = _sheet_rows(bytes(content))
+    return None if rows is None else [list(row) for row in rows]
+
+
+@functools.lru_cache(maxsize=2)
+def _sheet_rows(content):
+    """One upload asks for the sheet several times (which broker, which layout, then the parser): the
+    workbook is opened once per file content."""
     import openpyxl
     try:
         book = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
     except Exception:
         return None
     try:
-        return [list(row) for row in book.worksheets[0].iter_rows(values_only=True)]
+        return tuple(tuple(row) for row in book.worksheets[0].iter_rows(values_only=True))
     finally:
         book.close()
 

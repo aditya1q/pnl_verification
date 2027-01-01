@@ -25,7 +25,7 @@ import re
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
-from pymongo import ASCENDING, DESCENDING
+from pymongo import ASCENDING, DESCENDING, UpdateOne
 
 from .backoffice import Backoffice, ReportFilters, normalize_strike
 from .hkkr import HkkrError, hkkr_layout, is_hkkr_statement, parse_hkkr_mcx, parse_hkkr_statement
@@ -706,11 +706,14 @@ class McxCarryForwardStore(CarryForwardStore):
             raise McxError(f"this is the HKKR {' / '.join(report['exchanges'])} statement; upload it as the NSE / BSE C/F.")
         result = self._store_open_rows(report, source_file, "HKKR Arbitrager Statement")
         by_line = {row["line"]: row for row in report["rows"]}
+        updates = []
         for doc in self.collection.find({"exchange": EXCHANGE}, {"source_line": 1}):
             row = by_line[doc["source_line"]]
-            self.collection.update_one({"_id": doc["_id"]}, {"$set": {
+            updates.append(UpdateOne({"_id": doc["_id"]}, {"$set": {
                 "statement_date": report["statement_date"], "statement_close": float(row["statement_close"]),
-                "statement_pnl": float(row["statement_pnl"])}})
+                "statement_pnl": float(row["statement_pnl"])}}))
+        if updates:
+            self.collection.bulk_write(updates, ordered=False)
         result["statement_date"] = report["statement_date"]
         result["statement_pnl"] = round(float(sum(r["statement_pnl"] for r in report["rows"])), 2)
         return result
@@ -958,6 +961,12 @@ def parse_mcx_bhavcopy(content, filename=None):
                 raise McxError("bhavcopy date not found (no Date column and no date in the file name).")
             day = "-".join(found.groups())
     live = [r for r in rows if r["expiry_iso"] >= day and r["close"] > 0]
+    seen = set()
+    for r in live:  # checked before anything is stored: a duplicate would fail half-way through the import
+        key = (r["underlying"], r["instrument_name"], r["expiry_iso"], str(r["strike"]), r["option_type"])
+        if key in seen:
+            raise McxError(f"the MCX bhavcopy lists {' '.join(key)} twice; the file may be two days joined.")
+        seen.add(key)
     return {"date": day, "rows": [r for r in live if r["expiry_iso"] == day], "closes": live, "contracts": len(rows),
             "lot_bounds": lot_bounds}
 
@@ -1043,7 +1052,8 @@ class McxSettlementStore:
         (broker close first, bhavcopy Close where the broker had none) wins over the bhavcopy's own rows."""
         query = {"date": {"$lte": upto}} if upto else {}
         found = {}
-        docs = sorted(self.settlements.find(query), key=lambda d: SETTLE_RANK.get(d["source"], 9))
+        fields = {"_id": 0, "symbol": 1, "expiry": 1, "strike": 1, "option_type": 1, "date": 1, "price": 1, "source": 1}
+        docs = sorted(self.settlements.find(query, fields), key=lambda d: SETTLE_RANK.get(d["source"], 9))
         for d in docs:  # FINAL, then BROKER_CLOSE, then BHAVCOPY
             key = (EXCHANGE, d["symbol"], d["expiry"], normalize_strike(d["strike"]), d["option_type"])
             found.setdefault(key, (d["date"], d["price"]))
@@ -1295,7 +1305,7 @@ class McxDevolveStore:
                 raise McxError(f"{row['symbol']} {row['strike']} {row['option_type']}: the trade file has more "
                                f"trades than the {day} net position; is it the right client / day?")
             if close_buy or close_sell:  # the exchange's close-out (at intrinsic value; 0 if OTM): no charges
-                lot = row.get("lot_size") or LOT_SIZES.get(row["underlying"]) or 1
+                lot = float(row.get("lot_size") or LOT_SIZES.get(row["underlying"]) or 1)
                 closeouts.append({
                     "_id": f"{day}|{row['symbol']}|{row['expiry']}|{normalize_strike(row['strike'])}|{row['option_type']}",
                     **{f: row.get(f) for f in IDENTITY}, "exchange": EXCHANGE, "trade_date": day,
@@ -1340,23 +1350,32 @@ def rebuild_engine_inputs(db, cf_store, settlements):
     """Rebuild ``mcx_trades`` (each day's Buy / Sell per contract, in price units), ``mcx_market_prices``
     (the day's ClosRate, source BROKER_CLOSE) and the broker-close settlement prices from the daily
     MCX net positions after the C/F date. Returns {day: [notes]} (kept for the API; always empty)."""
-    trades, prices = db["mcx_trades"], db["mcx_market_prices"]
     cf_date = cf_store.cutoffs().get(EXCHANGE)
-    trades.delete_many({})
-    prices.delete_many({})
     if not cf_date:
+        _swap_engine_collections(db, [], [])
         settlements.replace_broker_closes([])
         return {}
     trade_docs, price_docs, closes = [], [], {}
+    net_docs = list(db["mcx_net_positions"].find({"trade_date": {"$gt": cf_date}}).sort("trade_date", ASCENDING))
+    cf_docs = list(cf_store.collection.find())
+    ru_docs = list(db[RU_COLLECTION].find({"date": {"$gt": cf_date}}).sort("date", ASCENDING))
+    devolve_docs = list(db[DEVOLVE_COLLECTION].find({"date": {"$gt": cf_date}}))
+    # Bhavcopy closes only of the contract series the account has (traded, carried, in the R&U or devolved
+    # into): the engine prices nothing else, and the whole bhavcopy history is ~50x more rows.
+    held = {(d["symbol"], d["expiry"], normalize_strike(d.get("strike")), d.get("option_type"))
+            for docs in (net_docs, cf_docs, ru_docs, devolve_docs) for d in docs if d.get("symbol")}
     # Closing price priority (user, 2026-12-10): the broker's close first (the day's net position
     # ClosRate, then the R&U Close Rate), the MCX bhavcopy Close only for contracts the broker did not
     # price that day. On expiry day the broker's ClosRate is its settlement price (it differs from the
     # bhavcopy Close, e.g. CRUDEOIL 19NOV: 7767 vs 7869), so it also settles the expiring contract.
     bhav, have = {}, set()
-    for doc in db[BHAV_CLOSE_COLLECTION].find({"date": {"$gt": cf_date}}):
+    for doc in db[BHAV_CLOSE_COLLECTION].find({"symbol": {"$in": sorted({key[0] for key in held})},
+                                               "date": {"$gt": cf_date}}, {"_id": 0, "imported_at": 0, "exchange": 0}):
+        if (doc["symbol"], doc["expiry"], normalize_strike(doc["strike"]), doc["option_type"]) not in held:
+            continue
         bhav[(doc["date"], doc["symbol"], doc["expiry"], normalize_strike(doc["strike"]), doc["option_type"])] = doc
-    for doc in db["mcx_net_positions"].find({"trade_date": {"$gt": cf_date}}).sort("trade_date", ASCENDING):
-        lot = doc.get("lot_size") or LOT_SIZES.get(doc["underlying"]) or 1
+    for doc in net_docs:
+        lot = _lot_number(doc.get("lot_size") or LOT_SIZES.get(doc["underlying"]) or 1)
         identity = {f: doc.get(f) for f in IDENTITY}
         day = doc["trade_date"]
         if doc.get("buy_qty") or doc.get("sell_qty"):
@@ -1373,13 +1392,13 @@ def rebuild_engine_inputs(db, cf_store, settlements):
                 closes[key] = (identity, day, float(doc["close_rate"]), doc.get("source_file"))
     # Without an MCX bhavcopy a contract settles at the broker's last ClosRate up to its expiry day
     # (the expiry day's own close when it traded that day), once a report on or after expiry is loaded.
-    for doc in cf_store.collection.find():
+    for doc in cf_docs:
         key = (doc["symbol"], doc["expiry"], normalize_strike(doc["strike"]), doc["option_type"])
         closes.setdefault(key, ({f: doc.get(f) for f in IDENTITY}, doc["as_of"], float(doc["price"]),
                                 doc.get("source_file")))
     # The day's MCX R&U report gives the Close Rate of every open contract, also those not traded that
     # day (absent from the day's net position); the net position's own ClosRate wins where both exist.
-    for doc in db[RU_COLLECTION].find({"date": {"$gt": cf_date}}).sort("date", ASCENDING):
+    for doc in ru_docs:
         day = doc["date"]
         key = (doc["symbol"], doc["expiry"], normalize_strike(doc["strike"]), doc["option_type"])
         if (day, *key) in have:
@@ -1402,8 +1421,7 @@ def rebuild_engine_inputs(db, cf_store, settlements):
             closes[key] = (identity, day, float(doc["close"]), doc.get("source_file"))
     # Settlement: the last close up to the expiry day (broker first on the same day), once a report on
     # or after expiry is loaded. It wins over the bhavcopy's own settlement rows (settlement_prices).
-    days = db["mcx_net_positions"].distinct("trade_date")
-    last_day = max(days) if days else cf_date
+    last_day = net_docs[-1]["trade_date"] if net_docs else cf_date
     settle_docs = []
     for key, (identity, day, price, source_file) in closes.items():
         expiry = _expiry_iso(key[1])
@@ -1414,24 +1432,55 @@ def rebuild_engine_inputs(db, cf_store, settlements):
     # Devolved ITM options: a futures buy / sell on the option expiry day at that day's futures close.
     day_close = {(d["date"], d["symbol"], d["expiry"]): d["ltp"] for d in price_docs
                  if d.get("instrument_name", "").startswith("FUT")}
-    for doc in db[DEVOLVE_COLLECTION].find({"date": {"$gt": cf_date}}):
+    devolve_prices = []
+    for doc in devolve_docs:
         price = day_close.get((doc["date"], doc["symbol"], doc["expiry"]))
         if price is None:
             continue  # no futures close that day yet: applied once the day's net position / bhavcopy is in
-        lot = LOT_SIZES.get(doc["underlying"]) or 1
+        lot = _lot_number(LOT_SIZES.get(doc["underlying"]) or 1)
         buy, sell = _units(doc["buy_lots"], lot), _units(doc["sell_lots"], lot)
-        db[DEVOLVE_COLLECTION].update_one({"_id": doc["_id"]}, {"$set": {"price": price}})
+        if doc.get("price") != price:
+            devolve_prices.append(UpdateOne({"_id": doc["_id"]}, {"$set": {"price": price}}))
         trade_docs.append({**{f: doc.get(f) for f in IDENTITY}, "exchange": EXCHANGE, "trade_date": doc["date"],
                            "multiplier": lot, "buy_qty": buy, "buy_value": buy * price, "sell_qty": sell,
                            "sell_value": sell * price, "report_buy_qty": doc["buy_lots"],
                            "report_sell_qty": doc["sell_lots"], "devolved": True,
                            "event_kind": doc.get("kind", "DEVOLVE")})
-    if trade_docs:
-        trades.insert_many(trade_docs)
-    if price_docs:
-        prices.insert_many(price_docs)
+    if devolve_prices:
+        db[DEVOLVE_COLLECTION].bulk_write(devolve_prices, ordered=False)
+    _swap_engine_collections(db, trade_docs, price_docs)
     settlements.replace_broker_closes(settle_docs)
     return {}
+
+
+MCX_ENGINE_INDEXES = ("mcx_trades", "mcx_market_prices")
+
+
+def ensure_engine_indexes(collection, name):
+    """Indexes of the engine's MCX inputs: the day's trades, and prices by contract series up to a date."""
+    if name == "mcx_trades":
+        collection.create_index([("trade_date", ASCENDING)], name="ix_mcx_trade_date")
+    else:
+        collection.create_index([("symbol", ASCENDING), ("strike", ASCENDING), ("date", ASCENDING)],
+                                name="ix_mcx_price_symbol_strike_date")
+
+
+def _swap_engine_collections(db, trade_docs, price_docs):
+    """Replace ``mcx_trades`` and ``mcx_market_prices`` with the rebuilt rows: written to a side collection
+    and renamed over the old one, so a reader never sees an empty or half-written collection and a failure
+    while building leaves the previous data in place."""
+    for name, docs in (("mcx_trades", trade_docs), ("mcx_market_prices", price_docs)):
+        side = db[f"{name}_rebuild"]
+        side.drop()
+        ensure_engine_indexes(side, name)
+        if docs:
+            side.insert_many(docs)
+        side.rename(name, dropTarget=True)
+
+
+def _lot_number(lot):
+    """A lot size as MongoDB can store it (a fractional lot size is a Decimal in the contract master)."""
+    return float(lot) if isinstance(lot, Decimal) else lot
 
 
 class McxEngineCarryForward:
@@ -1523,7 +1572,7 @@ class McxBackoffice(Backoffice):
             day = doc["date"]
             if not filters.in_range(day) or (cutoff and day <= cutoff) or doc.get("price") is None:
                 continue  # no price yet: not booked (rebuild_engine_inputs)
-            lot = LOT_SIZES.get(doc["underlying"]) or 1
+            lot = float(LOT_SIZES.get(doc["underlying"]) or 1)
             if doc.get("detail"):
                 strike_value = sum(abs(d["option_lots"]) * lot * float(d["strike"]) for d in doc["detail"])
             else:  # a hand entry without the options: the futures value is the closest known
