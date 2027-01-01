@@ -324,6 +324,26 @@ async def mcx_carry_forward_import(file: UploadFile = File(...), as_of: date | N
     return await run_in_threadpool(_with_store, action, "MCX Carry Forward import failed", True)
 
 
+@app.post("/api/carry-forward/cost/from-motilal")
+def carry_forward_cost_from_motilal():
+    """HKKR only: the cost of its NSE / BSE C/F = Motilal's open FIFO lots at the HKKR C/F date (same account;
+    HKKR's statement only shows the previous close). Motilal is read, never written."""
+    if current_broker() != "HKKR":
+        raise HTTPException(status_code=422, detail="This copies Motilal's cost into HKKR; switch the broker to HKKR.")
+    from .hkkr_costs import copy_cf_cost
+
+    def action(store):
+        reference = MongoStore(broker_database("MOTILAL"))
+        try:
+            return make_json_safe(copy_cf_cost(reference, store))
+        except OpeningPnlError as exc:
+            raise HTTPException(status_code=422, detail=f"C/F cost not copied: {exc}") from exc
+        finally:
+            reference.close()
+
+    return _with_store(action, "C/F cost copy failed", True)
+
+
 @app.post("/api/mcx/carry-forward/cost/from-motilal")
 def mcx_carry_forward_cost_from_motilal():
     """HKKR only: the cost of its MCX C/F = Motilal's open FIFO lots at the HKKR C/F date (same account; HKKR's

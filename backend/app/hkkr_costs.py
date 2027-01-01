@@ -61,3 +61,58 @@ def copy_mcx_cf_cost(reference, target):
         target.mcx_cf_costs.collection.insert_many(docs)
     return {"as_of": cf_date, "contracts": len(docs), "lots": sum(len(d["lots"]) for d in docs),
             "check": target.mcx_cf_costs.check()}
+
+
+def copy_cf_cost(reference, target):
+    """The same for NSE / BSE: ``reference`` (Motilal)'s open FIFO lots at ``target`` (HKKR)'s C/F date become the
+    cost of HKKR's C/F (``opening_pnl`` cost rows + ``cf_lots``). Only the cost of the positions open on the C/F
+    date is copied; every trade after it is HKKR's own net position. Every C/F contract must be open in Motilal
+    with the same quantity, or nothing is stored."""
+    from .opening_pnl import OpeningPnlError
+
+    cutoffs = target.backoffice.carry_forward.cutoffs()
+    if not cutoffs:
+        raise OpeningPnlError("import the HKKR Carry Forward first.")
+    ref_cutoffs = reference.backoffice.carry_forward.cutoffs()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    rows, lot_docs, problems = [], [], []
+    for exchange, cf_date in sorted(cutoffs.items()):
+        if not ref_cutoffs.get(exchange) or ref_cutoffs[exchange] > cf_date:
+            raise OpeningPnlError(f"Motilal's {exchange} data starts after the HKKR C/F date {cf_date}; its cost is "
+                                  "not known there.")
+        ledger = reference.backoffice._ledger(ReportFilters(exchange=exchange), upto=cf_date)
+        open_lots = {}
+        for entry in ledger.values():
+            qty, _, day = reference.backoffice._closing(entry, cf_date)
+            if qty:
+                meta = entry["meta"]
+                _id = "|".join([exchange, meta["symbol"], meta["expiry"], str(meta["strike"]), meta["option_type"]])
+                open_lots[_id] = [list(lot) for lot in dict(entry["days"])[day]["closing_lots"]]
+        for position in target.backoffice.carry_forward.collection.find({"exchange": exchange}):
+            _id = position["_id"]
+            lots = open_lots.pop(_id, None)
+            if lots is None:
+                problems.append(f"{_id}: open in HKKR ({position['qty']}), not in Motilal")
+                continue
+            if abs(sum(q for q, _ in lots) - position["qty"]) > QTY_TOLERANCE or len({q > 0 for q, _ in lots}) != 1:
+                problems.append(f"{_id}: HKKR {position['qty']}, Motilal {sum(q for q, _ in lots)}")
+                continue
+            cost = sum(abs(q) * p for q, p in lots)
+            rows.append({"_id": _id, "exchange": exchange, "symbol": position["symbol"],
+                         "instrument_name": position.get("instrument_name"), "as_of": cf_date,
+                         "unrealised_qty": position["qty"], "cost_value": cost,
+                         "cost_price": cost / abs(position["qty"]), "close_rate": position.get("price"),
+                         "source_file": f"Motilal open lots at the {cf_date} close", "imported_at": now})
+            lot_docs.append({"_id": f"{_id}@{cf_date}", "as_of": cf_date, "lots": lots,
+                             "source": f"Motilal open lots at the {cf_date} close"})
+        problems += [f"{_id}: open in Motilal, not in the HKKR C/F" for _id in sorted(open_lots)]
+    if problems:
+        raise OpeningPnlError(f"{len(problems)} C/F contract(s) differ between HKKR and Motilal, so the cost was not "
+                              f"copied. First: {problems[0]}")
+    store = target.backoffice.opening_pnl
+    store.rows.delete_many({})
+    store.cf_lots.delete_many({})
+    if rows:
+        store.rows.insert_many(rows)
+        store.cf_lots.insert_many(lot_docs)
+    return {"as_of": cutoffs, "contracts": len(rows), "lots": sum(len(d["lots"]) for d in lot_docs)}
