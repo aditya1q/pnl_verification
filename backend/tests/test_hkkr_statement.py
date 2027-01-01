@@ -185,6 +185,26 @@ class UploadTests(unittest.TestCase):
                          (5, LOT_SIZES["ALUMINI"], 308.35, "2026-11-24"))
         self.assertEqual(self.stores[0].db.carry_forward.count_documents({}), 0)
 
+    def test_cf_cost_lots_are_used_only_where_stored(self):
+        self.upload("HKKR", "/api/mcx/carry-forward", "mcx carry 25112026.xlsx", mcx_statement())
+        hkkr = self.stores[1]
+        alumini = hkkr.db.mcx_carry_forward.find_one({"underlying": "ALUMINI"})
+        crude = hkkr.db.mcx_carry_forward.find_one({"underlying": "CRUDEOIL"})
+        costs = hkkr.mcx_cf_costs.collection
+        # An R&U-style cost row (as Motilal's): one lot at cost, no FIFO lots.
+        costs.insert_one({"_id": crude["_id"], "as_of": crude["as_of"], "qty": crude["qty"],
+                          "multiplier": crude["multiplier"], "cost": 44000.0})
+        lots = [[3000.0, 300.0], [2000.0, 310.0]]  # 5 lots of ALUMINI (1000 each) bought in two days
+        costs.insert_one({"_id": alumini["_id"], "as_of": alumini["as_of"], "qty": alumini["qty"],
+                          "multiplier": alumini["multiplier"], "cost": 1520000.0, "lots": lots})
+        self.assertEqual(hkkr.mcx_cf_costs.lots(alumini["as_of"]), {alumini["_id"]: lots})
+        self.assertEqual(set(hkkr.mcx_cf_costs.costs(alumini["as_of"])), {alumini["_id"], crude["_id"]})
+        refused = self.client.post("/api/mcx/carry-forward/cost/from-motilal", headers={"X-Broker": "MOTILAL"})
+        self.assertEqual(refused.status_code, 422)
+        refused = self.client.post("/api/mcx/carry-forward/cost/from-motilal", headers={"X-Broker": "HKKR"})
+        self.assertEqual(refused.status_code, 422)  # the (empty) Motilal test database has no MCX data
+        self.assertIn("Motilal", refused.json()["detail"])
+
     def test_wrong_broker_or_file_is_refused(self):
         refused = self.upload("MOTILAL", "/api/backoffice/carry-forward", "10412_nse_25112026.xlsx", nse_statement())
         self.assertEqual(refused.status_code, 422)

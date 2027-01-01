@@ -189,6 +189,11 @@ class Backoffice:
     def __init__(self, db):
         self.db = db
         self.market_prices = db["market_prices"]
+        # One price per contract and day; without it each price upsert (a bhavcopy is thousands) scans the whole
+        # collection. Same key and name as the index the Motilal database already has, so there it is a no-op.
+        self.market_prices.create_index(
+            [(f, 1) for f in ("exchange", "symbol", "expiry", "strike", "option_type", "date")],
+            unique=True, name="uq_market_price_contract_date")
         self.carry_forward = CarryForwardStore(db)
         self.closing_rates = ClosingRateStore(db)
         self.net = self.closing_rates.net

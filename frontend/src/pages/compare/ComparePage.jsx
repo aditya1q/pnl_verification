@@ -69,7 +69,7 @@ function signed(format, value) {
 }
 
 // One date per button: indigo dot = Motilal net position, amber dot = HKKR; amber background = only one broker.
-function CompareDateStrip({ year, month, viewDate, days, onPick }) {
+function CompareDateStrip({ year, month, viewDate, days, mismatches, onPick }) {
   const daysInMonth = new Date(year, month + 1, 0).getDate();
   return (
     <div className="grid grid-cols-8 gap-1.5 sm:grid-cols-16" role="group" aria-label="Choose date">
@@ -78,13 +78,16 @@ function CompareDateStrip({ year, month, viewDate, days, onPick }) {
         const selected = viewDate === value;
         const brokers = days.get(value) || [];
         const both = brokers.length === BROKERS.length;
+        const differs = both ? mismatches[value] : null;
         const title = brokers.length === 0 ? "No net position at either broker"
-          : BROKERS.map((b) => `${b.label}: ${brokers.includes(b.value) ? "net position uploaded" : "missing"}`).join("\n");
+          : [...BROKERS.map((b) => `${b.label}: ${brokers.includes(b.value) ? "net position uploaded" : "missing"}`),
+            ...(differs ? [`Not matched: ${differs.join(", ")}`] : both ? ["Every value matches"] : [])].join("\n");
         return (
           <button key={value} type="button" onClick={() => onPick(value)} aria-pressed={selected} title={title}
             className={cn(
               "relative h-8 cursor-pointer rounded-md border text-xs tabular-nums transition-colors",
-              selected ? "border-primary bg-primary font-semibold text-primary-foreground shadow-sm"
+              selected ? cn("border-primary bg-primary font-semibold text-primary-foreground shadow-sm", differs && "ring-2 ring-red-500 ring-offset-1")
+                : differs ? "border-red-600 bg-red-500 font-semibold text-white hover:bg-red-600 dark:border-red-700 dark:bg-red-700 dark:hover:bg-red-600"
                 : both ? "border-emerald-200 bg-emerald-50 font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-950"
                   : brokers.length ? "border-amber-200 bg-amber-50 font-semibold text-amber-800 hover:bg-amber-100 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-300 dark:hover:bg-amber-950"
                     : "bg-card text-muted-foreground hover:bg-accent hover:text-accent-foreground",
@@ -108,6 +111,8 @@ function Legend() {
       {BROKERS.map((b) => (
         <span key={b.value} className="flex items-center gap-1.5"><span className={cn("size-1.5 rounded-full", BROKER_DOT[b.value])} />{b.label} net position</span>
       ))}
+      <span className="flex items-center gap-1.5"><span className="size-2.5 rounded-sm border border-emerald-200 bg-emerald-50 dark:border-emerald-900 dark:bg-emerald-950/50" />Every value matches</span>
+      <span className="flex items-center gap-1.5"><span className="size-2.5 rounded-sm border border-red-600 bg-red-500" />A value doesn't match</span>
       <span className="flex items-center gap-1.5"><span className="size-2.5 rounded-sm border border-amber-300 bg-amber-50 dark:border-amber-900 dark:bg-amber-950/50" />Only one broker uploaded</span>
     </div>
   );
@@ -224,6 +229,7 @@ export default function ComparePage() {
   const [pnlError, setPnlError] = useState("");
   const [status, setStatus] = useState("ALL");
   const [searchText, setSearchText] = useState("");
+  const [mismatches, setMismatches] = useState({});
 
   const shownDate = viewDate || today();
   const selected = new Date(`${shownDate}T00:00:00`);
@@ -243,6 +249,15 @@ export default function ComparePage() {
       })
       .catch((err) => setError(err.message));
   }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setMismatches({});
+    requestJson(`/api/compare/mismatches?exchange=${exchange}`, { signal: controller.signal })
+      .then((data) => setMismatches(data || {}))
+      .catch(() => {});
+    return () => controller.abort();
+  }, [exchange]);
 
   useEffect(() => {
     if (!viewDate) return undefined;
@@ -310,7 +325,7 @@ export default function ComparePage() {
             </Select>
           </div>
         </div>
-        <CompareDateStrip year={selectedYear} month={selectedMonth} viewDate={viewDate} days={days} onPick={setViewDate} />
+        <CompareDateStrip year={selectedYear} month={selectedMonth} viewDate={viewDate} days={days} mismatches={mismatches} onPick={setViewDate} />
         <Legend />
       </section>
 

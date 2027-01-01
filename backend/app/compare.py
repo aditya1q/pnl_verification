@@ -89,6 +89,38 @@ def compare_net_positions(stores, exchange, day):
             "rows": rows}
 
 
+def compare_mismatches(stores, exchange):
+    """{date: [what differs]} for the days both brokers have a net position on this exchange: the contract rows
+    (Different / only one broker) and the Day P&L figures. A day missing from the result matches on every value."""
+    days = [d["date"] for d in compare_days(stores) if d["exchange"] == exchange and len(d["brokers"]) == len(BROKERS)]
+    if not days:
+        return {}
+    pnl = {}
+    for broker, store in stores.items():
+        try:
+            backoffice = store.mcx_backoffice if exchange == "MCX" else store.backoffice
+            rows = backoffice.daily(ReportFilters(exchange=exchange, date_from=min(days), date_to=max(days)),
+                                    limit=100000)["rows"]
+            pnl[broker] = {r["date"]: r for r in rows}
+        except Exception:  # e.g. no C/F for this broker: its P&L can't match
+            pnl[broker] = None
+    out = {}
+    first, second = list(BROKERS)
+    for day in days:
+        reasons = []
+        counts = compare_net_positions(stores, exchange, day)["counts"]
+        if any(n for status, n in counts.items() if status != "MATCH"):
+            reasons.append("net position")
+        a = (pnl[first] or {}).get(day)
+        b = (pnl[second] or {}).get(day)
+        if pnl[first] is None or pnl[second] is None or (a is None) != (b is None) or (
+                a and any(abs(_num(b.get(f)) - _num(a.get(f))) > TOLERANCE for f in PNL_FIELDS)):
+            reasons.append("P&L")
+        if reasons:
+            out[day] = reasons
+    return out
+
+
 def compare_pnl(stores, exchange, day):
     """The day's Backoffice P&L (same engine and figures as the Backoffice page) of each broker."""
     filters = ReportFilters(exchange=exchange, date_from=day, date_to=day)

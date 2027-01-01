@@ -11,7 +11,7 @@ from .brokers import BROKERS, BrokerMiddleware, broker_database, broker_list, cu
 from .hkkr import is_hkkr_report, is_hkkr_statement
 from .backoffice import DAILY_SORT_FIELDS, MONTHLY_SORT_FIELDS, POSITION_SORT_FIELDS, ReportFilters
 from .carry_forward import CarryForwardError
-from .compare import EXCHANGES as COMPARE_EXCHANGES, compare_days, compare_net_positions, compare_pnl
+from .compare import EXCHANGES as COMPARE_EXCHANGES, compare_days, compare_mismatches, compare_net_positions, compare_pnl
 from .closing_rates import ROW_SORT_FIELDS, ClosingRateError
 from .config import CORS_ORIGINS
 from .bhavcopy import BhavcopyError
@@ -111,6 +111,12 @@ def compare_broker_net_positions(exchange: str = Query(..., max_length=3), trade
     exchange = _compare_exchange(exchange)
     return _with_all_brokers(lambda stores: compare_net_positions(stores, exchange, trade_date.isoformat()),
                              "Unable to compare the net positions")
+
+
+@app.get("/api/compare/mismatches")
+def compare_broker_mismatches(exchange: str = Query(..., max_length=3)):
+    exchange = _compare_exchange(exchange)
+    return _with_all_brokers(lambda stores: compare_mismatches(stores, exchange), "Unable to compare the brokers' days")
 
 
 @app.get("/api/compare/pnl")
@@ -289,6 +295,28 @@ async def mcx_carry_forward_import(file: UploadFile = File(...), as_of: date | N
             raise HTTPException(status_code=422, detail=f"MCX Carry Forward not imported: {exc}") from exc
 
     return _with_store(action, "MCX Carry Forward import failed")
+
+
+@app.post("/api/mcx/carry-forward/cost/from-motilal")
+def mcx_carry_forward_cost_from_motilal():
+    """HKKR only: the cost of its MCX C/F = Motilal's open FIFO lots at the HKKR C/F date (same account; HKKR's
+    statement only shows the previous close). Motilal is read, never written."""
+    if current_broker() != "HKKR":
+        raise HTTPException(status_code=422, detail="This copies Motilal's cost into HKKR; switch the broker to HKKR.")
+    from .hkkr_costs import copy_mcx_cf_cost
+
+    def action(store):
+        reference = MongoStore(broker_database("MOTILAL"))
+        try:
+            result = copy_mcx_cf_cost(reference, store)
+        except CarryForwardError as exc:
+            raise HTTPException(status_code=422, detail=f"MCX C/F cost not copied: {exc}") from exc
+        finally:
+            reference.close()
+        store.rebuild_mcx()
+        return result
+
+    return _with_store(action, "MCX C/F cost copy failed")
 
 
 @app.get("/api/mcx/carry-forward/cost")

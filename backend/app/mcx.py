@@ -843,8 +843,12 @@ class McxCfCostStore:
     def costs(self, as_of):
         return self._usable(as_of)
 
-    def lots(self, _as_of):
-        return {}
+    def lots(self, as_of):
+        """{_id: [[signed qty in units, price], ...] oldest first} of cost rows that carry their FIFO lots (HKKR's
+        C/F cost copied from Motilal, see hkkr_costs); the R&U cost rows have none (one lot at cost)."""
+        usable = self._usable(as_of)
+        return {d["_id"]: [list(lot) for lot in d["lots"]]
+                for d in self.collection.find({"as_of": as_of, "lots": {"$exists": True}}) if d["_id"] in usable}
 
     def summary(self):
         return None
